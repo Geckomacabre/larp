@@ -361,7 +361,7 @@ unsafe extern "C" fn at_native_aligned(_regs: *mut Regs) {
 
 /// Before each of the title's native calls (the hook at [`SITE`], through [`at_native_aligned`]).
 unsafe extern "C" fn at_native(_regs: *mut Regs) {
-    if !READY.load(Ordering::Relaxed) {
+    if !READY.load(Ordering::Relaxed) || script::servicing() {
         return;
     }
     let frame = larp_gpu::frame::current();

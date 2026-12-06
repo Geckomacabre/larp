@@ -122,6 +122,10 @@ static STUB: AtomicUsize = AtomicUsize::new(0);
 /// A request waits, or unpins do: the hook arms.
 static WORK: AtomicBool = AtomicBool::new(false);
 static LOGGED: AtomicU32 = AtomicU32::new(0);
+/// Why a request may wait: returns taken, of those not idle once back, threads not linking the program.
+static ARMED_N: AtomicU32 = AtomicU32::new(0);
+static NOT_IDLE_N: AtomicU32 = AtomicU32::new(0);
+static NO_PROGRAM_N: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -148,6 +152,12 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static SAVED_RET: Cell<u64> = const { Cell::new(0) };
     static SAVED_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Inside a script call of ours on this thread: the title's natives it reaches must not tick plugin
+/// scripts (a fiber would run inside the request it waits for).
+pub(super) fn servicing() -> bool {
+    SERVICING.get()
 }
 
 fn read<T: Copy>(at: usize) -> T {
@@ -194,6 +204,7 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     SAVED_RET.set(r.ret);
     SAVED_THREAD.set(thread);
     ARMED.set(true);
+    ARMED_N.fetch_add(1, Ordering::Relaxed);
     r.ret = STUB.load(Ordering::Relaxed) as u64;
 }
 
@@ -208,6 +219,8 @@ unsafe extern "C" fn after_script_call(_rax: u64, slot: *mut u64) {
         // SAFETY: on the owner thread, the borrowed script thread idle.
         unsafe { service(thread) };
         SERVICING.set(false);
+    } else {
+        NOT_IDLE_N.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -266,7 +279,10 @@ struct HeapSave([u32; 16]);
 /// Runs `q` on `thread`; `None` leaves it waiting (this thread does not link the program).
 unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
     let base = BASE.load(Ordering::Relaxed);
-    let program = find_program(thread, q.program)?;
+    let Some(program) = find_program(thread, q.program) else {
+        NO_PROGRAM_N.fetch_add(1, Ordering::Relaxed);
+        return None;
+    };
     let n = LOGGED.fetch_add(1, Ordering::Relaxed);
     let code = read::<usize>(program + PROGRAM_CODE);
     let size = read::<u32>(program + PROGRAM_CODE_SIZE);
@@ -380,15 +396,17 @@ fn vehicle_task_type_ok(program: usize) -> bool {
         && read::<u32>(base + 0x1C) == 0x8000_002E
 }
 
-/// The vehicle wrapper's offset from the program's code: in a page of ours within 4 GiB after it, else
-/// in the zero tail of the committed view that ends the program.
+/// The vehicle wrapper's offset from the program's code: in a page of ours within 2 GiB after it
+/// (`script_call` takes an offset with bit 31 set for something else, not the VM). chiev-vi's other
+/// place, the zero tail of the program's committed view (for a host with no free pages), is not used:
+/// nothing shows that view is the program's own under larp.
 fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
     static PLACED: Mutex<Option<(usize, u32)>> = Mutex::new(None);
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((c, o)) = *placed
         && c == code
     {
-        return Some(o);
+        return (o != 0).then_some(o);
     }
     if !vehicle_task_type_ok(program) {
         tracing::warn!("shvi: vehicle wrapper not made: the program's task type 0xAFA is not as expected");
@@ -397,19 +415,23 @@ fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
     let bytes = vehicle_wrapper();
     // Windows on x64: 64 KiB allocation granularity, 4 KiB pages.
     let (gran, page) = (0x1_0000usize, 0x1000usize);
-    let end = code + u32::MAX as usize;
-    let mut at = (code + NATIVE_CODE_SIZE as usize + gran - 1) & !(gran - 1);
-    while at < end && end - at >= page {
+    let reach = 0x8000_0000usize;
+    let first = (code + NATIVE_CODE_SIZE as usize + gran - 1) & !(gran - 1);
+    let mut at = first;
+    let mut seen: Option<(usize, usize, u32)> = None; // the first region looked at: base, size, state
+    while at - code + page <= reach {
+        // SAFETY: plain query of a zeroed structure.
         let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: plain query.
+        // SAFETY: as above.
         if unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)) } == 0 {
             break;
         }
+        seen.get_or_insert((m.BaseAddress as usize, m.RegionSize, m.State));
         if m.State == MEM_FREE {
             // SAFETY: a free range; ours once allocated.
             let stub = unsafe { VirtualAlloc(at as _, page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
             if stub != 0 {
-                if stub < code || stub - code > u32::MAX as usize {
+                if stub < code || stub - code + page > reach {
                     // SAFETY: ours.
                     unsafe { VirtualFree(stub as _, 0, MEM_RELEASE) };
                     break;
@@ -432,42 +454,17 @@ fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
         }
         at = (next + gran - 1) & !(gran - 1);
     }
-    // The tail of the program's last committed view: it and 4 KiB before it must be zero (or ours).
-    let imports = read::<usize>(program + PROGRAM_IMPORTS);
-    let count = read::<u32>(program + PROGRAM_IMPORT_COUNT) as usize;
-    let mut last = code + NATIVE_CODE_SIZE as usize;
-    if imports > last && count < 4096 {
-        last = last.max(imports + count * 24);
-    }
-    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: plain query.
-    if unsafe { VirtualQuery(last as _, &mut m, std::mem::size_of_val(&m)) } == 0
-        || m.State != MEM_COMMIT
-        || m.Protect != PAGE_READWRITE
-    {
-        tracing::warn!("shvi: vehicle wrapper not made: no free page near the code and no usable tail");
-        return None;
-    }
-    let stub = m.BaseAddress as usize + m.RegionSize - 0x100;
-    if stub < last + 0x1000 || stub - code > u32::MAX as usize {
-        tracing::warn!("shvi: vehicle wrapper not made: the program's tail is too short");
-        return None;
-    }
-    // SAFETY: committed read-write memory of the view (queried above).
-    let room = unsafe { std::slice::from_raw_parts((stub - 0x1000) as *const u8, 0x1000 + bytes.len()) };
-    let ours = room[0x1000..] == bytes;
-    if !ours && room.iter().any(|&b| b != 0) {
-        tracing::warn!("shvi: vehicle wrapper not made: the program's tail is in use");
-        return None;
-    }
-    if !ours {
-        // SAFETY: as above.
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub as *mut u8, bytes.len()) };
-    }
-    let o = (stub - code) as u32;
-    tracing::info!(offset = format_args!("{o:#x}"), "shvi: vehicle wrapper made in the program's tail");
-    // Not kept: checked again on every call.
-    Some(o)
+    let (rb, rs, st) = seen.unwrap_or_default();
+    tracing::warn!(
+        code = format_args!("{code:#x}"),
+        region = format_args!("{rb:#x}"),
+        size = format_args!("{rs:#x}"),
+        state = format_args!("{st:#x}"),
+        "shvi: vehicle wrapper not made: no free page within 2 GiB after the program's code"
+    );
+    // Not tried again for this program (0 is never a wrapper's offset).
+    *placed = Some((code, 0));
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -599,7 +596,8 @@ pub unsafe extern "C" fn script_call(
     }
     WORK.store(true, Ordering::Relaxed);
     loop {
-        // SAFETY: as above. The request runs (whole) between two ticks of this fiber, never across one.
+        // SAFETY: as above. The request runs (whole) between two ticks of this fiber, never across one
+        // (at_native does not tick while servicing).
         unsafe { super::script_wait(0) };
         let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some_and(|r| r.done) {
@@ -615,7 +613,13 @@ pub unsafe extern "C" fn script_call(
         }
         if super::now_ms() > deadline {
             *slot = None;
-            tracing::warn!(offset = format_args!("{offset:#x}"), "shvi: script call not taken by a script thread in 3 s");
+            tracing::warn!(
+                offset = format_args!("{offset:#x}"),
+                returns_taken = ARMED_N.load(Ordering::Relaxed),
+                not_idle_after = NOT_IDLE_N.load(Ordering::Relaxed),
+                thread_without_program = NO_PROGRAM_N.load(Ordering::Relaxed),
+                "shvi: script call not taken by a script thread in 3 s (counts since start)"
+            );
             return NOT_READY;
         }
     }
