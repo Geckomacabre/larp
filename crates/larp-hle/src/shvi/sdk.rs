@@ -19,9 +19,14 @@
 //!   folder (`id rva name confidence` a line, made from ScriptHook VI's NativeDB for this build;
 //!   [`load_names`]), whose handlers are checked as `natives.txt`'s are; an id the list adds is
 //!   callable by id too. A plain id is called as it is. `STRING_HASH(text, seed)` is answered here.
-//!   A name with nothing behind it (one of their host's own drawing calls, `UI_DRAW_RECT`,
-//!   `UI_DRAW_TEXT`, `UI_DISABLE_MENU_CONTROLS`, ...) returns zeros, is logged once, and
-//!   `native_exists` says 0 for it.
+//!   A name with nothing behind it returns zeros, is logged once, and `native_exists` says 0.
+//! - Drawing, as their host's own names have it (the SDK's menu toolkit draws only so):
+//!   `UI_DRAW_RECT(x, y, w, h, rgba)` and `UI_DRAW_TEXT(text, x, y, scale, font, rgba, align)`,
+//!   in fractions of the picture, colours `0xRRGGBBAA`, text `scale * 0.06` of the picture's height
+//!   in font 0 regular, 1 bold or 2 narrow. A frame's calls are the marks larp's overlay shows
+//!   (`larp_gpu::overlay::show_marks`): shown again when they change, at most 30 times a second,
+//!   gone in a frame without any. `UI_DISABLE_MENU_CONTROLS()` holds the title's input that
+//!   frame, as VI Menu's open menu does.
 //! - Not here (each answers `SHVI_E_UNSUPPORTED` or null, as the ABI lets a host): the online
 //!   guard (larp runs offline; `is_blocked` is 0), `global_ptr`, entity lists and pointers,
 //!   statics, present callbacks, script function calls, object pins and the HUD text calls.
@@ -30,6 +35,8 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
+
+use larp_gpu::overlay::Mark;
 
 use super::{CALL, Entry, NATIVES, SCRIPTS, Script};
 
@@ -215,6 +222,8 @@ enum Target {
     Native(u64),
     /// `STRING_HASH(text, seed)`, answered here.
     StringHash,
+    /// `UI_DRAW_RECT`, `UI_DRAW_TEXT`, `UI_DISABLE_MENU_CONTROLS`.
+    Draw(u8),
     /// Nothing: zeros back.
     Nothing,
 }
@@ -225,6 +234,11 @@ fn resolve(hash: u64, names: &HashMap<u64, u64>) -> Target {
     }
     if hash == engine_hash("STRING_HASH") {
         return Target::StringHash;
+    }
+    for (kind, name) in [(DRAW_RECT, "UI_DRAW_RECT"), (DRAW_TEXT, "UI_DRAW_TEXT"), (HOLD_CONTROLS, "UI_DISABLE_MENU_CONTROLS")] {
+        if hash == engine_hash(name) {
+            return Target::Draw(kind);
+        }
     }
     names.get(&hash).map_or(Target::Nothing, |&id| Target::Native(id))
 }
@@ -240,6 +254,9 @@ fn names() -> &'static HashMap<u64, u64> {
 const HOST: u8 = 0;
 const STRING_HASH: u8 = 1;
 const NOTHING: u8 = 2;
+const DRAW_RECT: u8 = 3;
+const DRAW_TEXT: u8 = 4;
+const HOLD_CONTROLS: u8 = 5;
 /// What the call being built goes to.
 static PENDING: AtomicU8 = AtomicU8::new(HOST);
 /// Name hashes with nothing behind them, logged once each.
@@ -249,6 +266,7 @@ unsafe extern "C" fn native_init(hash: u64) {
     let (kind, id) = match resolve(hash, names()) {
         Target::Native(id) => (HOST, id),
         Target::StringHash => (STRING_HASH, hash),
+        Target::Draw(kind) => (kind, hash),
         Target::Nothing => {
             if UNKNOWN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashSet::new).insert(hash) {
                 tracing::info!(
@@ -279,13 +297,38 @@ unsafe extern "C" fn native_call() -> *mut u64 {
             // SAFETY: only the owner thread's fibers build calls, as for the host's natives.
             let c = unsafe { &mut *std::ptr::addr_of_mut!(CALL) };
             c.ret = [0; 16];
-            if kind == STRING_HASH {
-                let text = c.args[0] as *const c_char;
-                if !text.is_null() {
-                    // SAFETY: the plugin's NUL-terminated text.
-                    let bytes = unsafe { std::ffi::CStr::from_ptr(text) }.to_bytes();
-                    c.ret[0] = u64::from(string_hash(bytes, c.args[1] as u32));
+            let f = |i: usize| f32::from_bits(c.args[i] as u32);
+            let text = |i: usize| {
+                let p = c.args[i] as *const c_char;
+                // SAFETY: the plugin's NUL-terminated text, read during its call.
+                (!p.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(p) }.to_bytes())
+            };
+            let colour = |i: usize| (c.args[i] as u32).to_be_bytes();
+            match kind {
+                STRING_HASH => {
+                    if let Some(bytes) = text(0) {
+                        c.ret[0] = u64::from(string_hash(bytes, c.args[1] as u32));
+                    }
                 }
+                DRAW_RECT => mark(Mark::Rect { x: f(0), y: f(1), w: f(2), h: f(3), rgba: colour(4) }),
+                DRAW_TEXT => {
+                    if let Some(bytes) = text(0).filter(|b| !b.is_empty()) {
+                        mark(Mark::Text {
+                            text: String::from_utf8_lossy(bytes).into_owned(),
+                            x: f(1),
+                            y: f(2),
+                            size: f(3) * TEXT_SCALE,
+                            face: (c.args[4] as i32).clamp(0, 2) as u8,
+                            rgba: colour(5),
+                            align: (c.args[6] as i32).clamp(0, 2) as u8,
+                        });
+                    }
+                }
+                HOLD_CONTROLS => {
+                    HOLDING.store(true, Ordering::Relaxed);
+                    crate::modules::gameinput::script_menu::set_open(true);
+                }
+                _ => {}
             }
             c.ret.as_mut_ptr()
         }
@@ -295,8 +338,53 @@ unsafe extern "C" fn native_call() -> *mut u64 {
 unsafe extern "C" fn native_exists(hash: u64) -> i32 {
     match resolve(hash, names()) {
         Target::Native(id) => i32::from(NATIVES.get().is_some_and(|m| m.contains_key(&id))),
-        Target::StringHash => 1,
+        Target::StringHash | Target::Draw(_) => 1,
         Target::Nothing => 0,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Drawing
+
+/// Text height per unit of `UI_DRAW_TEXT`'s scale, as a fraction of the picture's height.
+const TEXT_SCALE: f32 = 0.06;
+/// Shortest time between two shows of changed marks.
+const MARKS_EVERY_MS: u64 = 33;
+
+/// This frame's marks so far.
+static MARKS: Mutex<Vec<Mark>> = Mutex::new(Vec::new());
+/// The marks shown, and when.
+static SHOWN: Mutex<(Vec<Mark>, u64)> = Mutex::new((Vec::new(), 0));
+/// Whether `UI_DISABLE_MENU_CONTROLS` was called this frame, and the frame before.
+static HOLDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn mark(m: Mark) {
+    let mut marks = MARKS.lock().unwrap_or_else(|e| e.into_inner());
+    // A runaway plugin cannot grow it without end.
+    if marks.len() < 4096 {
+        marks.push(m);
+    }
+}
+
+/// The end of a tick: this frame's marks to the overlay if they changed, and the input let go
+/// in the first frame the plugins stop holding it.
+pub(super) fn end_frame() {
+    let marks = std::mem::take(&mut *MARKS.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if marks != shown.0 {
+        let now = super::now_ms();
+        if marks.is_empty() {
+            larp_gpu::overlay::hide_marks();
+            *shown = (marks, now);
+        } else if now.saturating_sub(shown.1) >= MARKS_EVERY_MS || shown.0.is_empty() {
+            larp_gpu::overlay::show_marks(marks.clone());
+            *shown = (marks, now);
+        }
+    }
+    let holding = HOLDING.swap(false, Ordering::Relaxed);
+    if HELD.swap(holding, Ordering::Relaxed) && !holding {
+        crate::modules::gameinput::script_menu::set_open(false);
     }
 }
 
@@ -536,7 +624,9 @@ mod tests {
         assert_eq!(resolve(engine_hash("ACTIVATE_AUDIO_SLOWMO_MODE"), &names), Target::Native(0x45D1_4887_2FEF_FA2D));
         assert_eq!(resolve(engine_hash("_0x6DB0EED6AECC307E"), &names), Target::Native(0x6DB0_EED6_AECC_307E));
         assert_eq!(resolve(engine_hash("ACTIVATE_PHYSICS"), &names), Target::Nothing);
-        assert_eq!(resolve(engine_hash("UI_DRAW_RECT"), &names), Target::Nothing);
+        assert_eq!(resolve(engine_hash("UI_DRAW_RECT"), &names), Target::Draw(DRAW_RECT));
+        assert_eq!(resolve(engine_hash("UI_DRAW_TEXT"), &names), Target::Draw(DRAW_TEXT));
+        assert_eq!(resolve(engine_hash("SOMETHING_ELSE"), &names), Target::Nothing);
         assert_eq!(resolve(engine_hash("string_hash"), &names), Target::StringHash);
         assert_eq!(resolve(0x8A1A_5522_F534_D835, &names), Target::Native(0x8A1A_5522_F534_D835), "ids pass as they are");
     }

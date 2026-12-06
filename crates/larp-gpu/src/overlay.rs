@@ -3,7 +3,8 @@
 //! ([`perf`]) in the top left corner, the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, and a Script Hook VI menu
 //! (`larp_hle::shvi`) at a side with its small panel in the bottom right
-//! corner, each shown and hidden on its own.
+//! corner, each shown and hidden on its own; and marks a plugin places
+//! anywhere on the picture ([`show_marks`]: rectangles and lines of text).
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -100,9 +101,11 @@ enum Place {
     Top = 2,
     Side = 3,
     Low = 4,
+    /// Wherever the marks are ([`show_marks`]).
+    Marks = 5,
 }
 
-const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Low];
+const PLACES: [Place; 6] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Low, Place::Marks];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -116,14 +119,28 @@ struct Slot {
 /// solid each pixel is over the frame), or none if it does not fit.
 pub type Painter = std::sync::Arc<dyn Fn(u32, u32) -> Option<(u32, u32, Vec<[u8; 4]>)> + Send + Sync>;
 
-/// What a place shows: a panel of text, or a picture painted by its owner.
+/// What a place shows: a panel of text, a picture painted by its owner, or marks.
 #[derive(Clone)]
 enum Content {
     Panel(Panel),
     Painted(Painter),
+    Marks(std::sync::Arc<Vec<Mark>>),
 }
 
-static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+/// A mark on the title's picture, placed in fractions of it (0..1 from its
+/// top left; on a window of another shape, of the part the title's picture
+/// is drawn in). Colours are RGBA, not premultiplied.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Mark {
+    /// A filled rectangle.
+    Rect { x: f32, y: f32, w: f32, h: f32, rgba: [u8; 4] },
+    /// A line of text `size` high (a fraction of the picture's height) in
+    /// `face` (0 regular, 1 bold, 2 narrow), its top at `y` and `x` at its
+    /// left edge, middle or right edge (`align` 0, 1 or 2).
+    Text { text: String, x: f32, y: f32, size: f32, face: u8, rgba: [u8; 4], align: u8 },
+}
+
+static SLOTS: [Slot; 6] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 6];
 /// Whether the side's panel stands at the right edge (else the left).
 static SIDE_RIGHT: AtomicBool = AtomicBool::new(false);
 /// Whether any panel shows: the one thing the present reads while none does.
@@ -213,6 +230,121 @@ pub fn show_low(panel: Panel) {
 /// Shows no panel in the bottom right corner from the next present on.
 pub fn hide_low() {
     take_away(Place::Low);
+}
+
+/// Shows `marks` over the picture from the next present on, in place of
+/// the ones shown: drawn into a picture of their own, as large as they
+/// reach, blended over the frame (nothing is drawn where blending cannot
+/// be done). Painted again only when shown again.
+pub fn show_marks(marks: Vec<Mark>) {
+    put_content(Place::Marks, Content::Marks(std::sync::Arc::new(marks)));
+}
+
+/// Shows no marks from the next present on.
+pub fn hide_marks() {
+    take_away(Place::Marks);
+}
+
+/// The marks drawn for an output `width` x `height`: a picture as large as
+/// they reach, with where it stands. A mark is placed in the part of the
+/// output the title's picture is drawn in. Marks that reach nothing give a
+/// transparent pixel.
+fn paint_marks(marks: &[Mark], (width, height): (u32, u32), part: (f32, f32, f32, f32)) -> Picture {
+    let (vx, vy, vw, vh) = part;
+    // Each mark as a rectangle of pixels and what fills it.
+    enum Fill {
+        Solid,
+        Coverage(std::sync::Arc<(u32, u32, Vec<u8>)>),
+    }
+    let mut placed: Vec<(i64, i64, i64, i64, [u8; 4], Fill)> = Vec::with_capacity(marks.len());
+    for mark in marks {
+        match mark {
+            Mark::Rect { x, y, w, h, rgba } => {
+                let x0 = (vx + x * vw).round() as i64;
+                let y0 = (vy + y * vh).round() as i64;
+                let x1 = (vx + (x + w) * vw).round() as i64;
+                let y1 = (vy + (y + h) * vh).round() as i64;
+                if x1 > x0 && y1 > y0 && rgba[3] > 0 {
+                    placed.push((x0, y0, x1, y1, *rgba, Fill::Solid));
+                }
+            }
+            Mark::Text { text, x, y, size, face, rgba, align } => {
+                let px = (size * vh).round();
+                if !(1.0..=1024.0).contains(&px) || rgba[3] == 0 {
+                    continue;
+                }
+                let Some(line) = font::line_mask(text, px as u32, *face) else { continue };
+                let (lw, lh) = (i64::from(line.0), i64::from(line.1));
+                let left = (vx + x * vw).round() as i64 - match align {
+                    1 => lw / 2,
+                    2 => lw,
+                    _ => 0,
+                };
+                let top = (vy + y * vh).round() as i64;
+                placed.push((left, top, left + lw, top + lh, *rgba, Fill::Coverage(line)));
+            }
+        }
+    }
+    let (w, h) = (i64::from(width), i64::from(height));
+    let clip = |(x0, y0, x1, y1): (i64, i64, i64, i64)| (x0.clamp(0, w), y0.clamp(0, h), x1.clamp(0, w), y1.clamp(0, h));
+    let mut reach: Option<(i64, i64, i64, i64)> = None;
+    for &(x0, y0, x1, y1, ..) in &placed {
+        let (x0, y0, x1, y1) = clip((x0, y0, x1, y1));
+        if x1 > x0 && y1 > y0 {
+            reach = Some(match reach {
+                None => (x0, y0, x1, y1),
+                Some((a, b, c, d)) => (a.min(x0), b.min(y0), c.max(x1), d.max(y1)),
+            });
+        }
+    }
+    let Some((rx0, ry0, rx1, ry1)) = reach else {
+        return Picture { width: 1, height: 1, pixels: vec![[0; 3]], rgba: Some(vec![[0; 4]]), at: Some((0, 0)) };
+    };
+    let (pw, ph) = ((rx1 - rx0) as usize, (ry1 - ry0) as usize);
+    // Straight-alpha colour per pixel, each mark laid over what is under it.
+    let mut px = vec![[0f32; 4]; pw * ph];
+    let mut over = |i: usize, c: [u8; 4], cover: f32| {
+        let a = f32::from(c[3]) / 255.0 * cover;
+        if a <= 0.0 {
+            return;
+        }
+        let d = px[i];
+        let out_a = a + d[3] * (1.0 - a);
+        for n in 0..3 {
+            px[i][n] = (f32::from(c[n]) * a + d[n] * d[3] * (1.0 - a)) / out_a;
+        }
+        px[i][3] = out_a;
+    };
+    for (x0, y0, x1, y1, rgba, fill) in &placed {
+        let (cx0, cy0, cx1, cy1) = clip((*x0, *y0, *x1, *y1));
+        for y in cy0..cy1 {
+            for x in cx0..cx1 {
+                let i = (y - ry0) as usize * pw + (x - rx0) as usize;
+                let cover = match fill {
+                    Fill::Solid => 1.0,
+                    Fill::Coverage(line) => {
+                        let (lx, ly) = ((x - x0) as usize, (y - y0) as usize);
+                        f32::from(line.2[ly * line.0 as usize + lx]) / 255.0
+                    }
+                };
+                over(i, *rgba, cover);
+            }
+        }
+    }
+    let rgba: Vec<[u8; 4]> = px.iter().map(|p| p.map(|v| v.round().clamp(0.0, 255.0) as u8)).collect();
+    let rgba: Vec<[u8; 4]> =
+        rgba.iter().zip(&px).map(|(c, p)| [c[0], c[1], c[2], (p[3] * 255.0).round().clamp(0.0, 255.0) as u8]).collect();
+    let pixels = rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
+    Picture { width: pw as u32, height: ph as u32, pixels, rgba: Some(rgba), at: Some((rx0 as u32, ry0 as u32)) }
+}
+
+/// The part of an output `width` x `height` the title's picture is drawn
+/// in: x, y, width, height in pixels.
+fn picture_part(width: u32, height: u32) -> (f32, f32, f32, f32) {
+    match crate::planes::aspect_viewport([width, height]) {
+        Some(vp) if vp.Width > 0.0 && vp.Height > 0.0 => (vp.TopLeftX, vp.TopLeftY, vp.Width, vp.Height),
+        _ => (0.0, 0.0, width as f32, height as f32),
+    }
 }
 
 /// Whether a panel is to be drawn.
@@ -323,6 +455,8 @@ pub(crate) struct Picture {
     /// A painted picture's own pixels with their alpha: blended over the
     /// frame where the pass for it can be made (`blend`).
     pub(crate) rgba: Option<Vec<[u8; 4]>>,
+    /// Where it stands on the output (marks); else where its place puts it.
+    pub(crate) at: Option<(u32, u32)>,
 }
 
 /// Draws `panel` as `look` has it. An edge is its place before scaling
@@ -494,6 +628,7 @@ fn raster(panel: &Panel, look: Look) -> Picture {
         height,
         pixels,
         rgba: None,
+        at: None,
     }
 }
 
@@ -604,8 +739,12 @@ fn picture(
                 return None;
             }
             let rgb = pixels.iter().map(|&[r, g, b, _]| [r, g, b]).collect();
-            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels) };
+            let picture = Picture { width, height, pixels: rgb, rgba: Some(pixels), at: None };
             Some((number, squeeze(picture, squeeze_by.0, squeeze_by.1), 0))
+        }
+        Content::Marks(marks) => {
+            let part = picture_part(output.0, output.1);
+            Some((number, paint_marks(&marks, output, part), 0))
         }
     }
 }
@@ -671,7 +810,7 @@ fn squeeze(picture: Picture, fx: f32, fy: f32) -> Picture {
         Some(rgba) => rgba.iter().map(|&[r, g, b, _]| [r, g, b]).collect(),
         None => resample(&picture.pixels, (w, h), (nw, nh)),
     };
-    Picture { width: nw as u32, height: nh as u32, pixels, rgba }
+    Picture { width: nw as u32, height: nh as u32, pixels, rgba, at: picture.at }
 }
 
 /// How much narrower (or lower) a panel is drawn on an output `width` x `height`, so that
@@ -898,6 +1037,8 @@ mod copy {
         inset: u32,
         /// The buffer holds RGBA blended over the frame, not a texture copied.
         blend: bool,
+        /// Where the picture stands, when it says (the marks').
+        at: Option<(u32, u32)>,
     }
 
     /// Between the corner's panel and the output's edges, before scaling.
@@ -916,7 +1057,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
+    static DRAWN: [Mutex<Option<Drawn>>; 6] = [const { Mutex::new(None) }; 6];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -968,7 +1109,7 @@ mod copy {
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
-        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false });
+        let d = drawn.get_or_insert_with(|| Drawn { output, buffer: None, number: 0, inset: 0, blend: false, at: None });
         let (fx, fy) = (sq.0 as f32 / 4096.0, sq.1 as f32 / 4096.0);
         let draw = |panel: &Panel| {
             let (picture, inset) = match place {
@@ -992,10 +1133,17 @@ mod copy {
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
                 }
+                // Marks are never a panel.
+                Place::Marks => return None,
             };
             Some((squeeze(picture, fx, fy), inset))
         };
+        if place == Place::Marks && !super::blend::ready(host, format) {
+            // Marks are only ever blended: a copied picture would hide the frame under them.
+            return None;
+        }
         if let Some((number, picture, inset)) = picture(place, d.number, (width, height), (fx, fy), draw) {
+            d.at = picture.at;
             if let Some(rgba) = picture.rgba.as_ref().filter(|_| super::blend::ready(host, format)) {
                 let pitch = u64::from(picture.width) * 4;
                 let (resource, data) = host.upload_buffer(crate::hostmem::Pool::Upload, pitch * u64::from(picture.height))?;
@@ -1054,6 +1202,7 @@ mod copy {
             Place::Side if SIDE_RIGHT.load(std::sync::atomic::Ordering::Relaxed) => (width - f.Width - inset, (height - f.Height) / 2),
             Place::Side => (inset, (height - f.Height) / 2),
             Place::Low => (width - f.Width - inset, height - f.Height - inset),
+            Place::Marks => return None,
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
@@ -1086,11 +1235,89 @@ mod copy {
     ) -> Option<ID3D12Resource> {
         let (buffer, footprint) = d.buffer.as_ref()?;
         let f = footprint.Footprint;
-        if f.Width > width || f.Height > height {
+        let at = d.at.unwrap_or(((width.saturating_sub(f.Width)) / 2, (height.saturating_sub(f.Height)) / 2));
+        if at.0 + f.Width > width || at.1 + f.Height > height {
             return None;
         }
-        let at = ((width - f.Width) / 2, (height - f.Height) / 2);
         super::blend::draw(host, list, back, format, (width, height), buffer, f.RowPitch, at, (f.Width, f.Height))
             .then(|| buffer.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mark, paint_marks};
+
+    #[test]
+    fn marks_stand_where_they_are_placed() {
+        let marks = [
+            Mark::Rect { x: 0.25, y: 0.5, w: 0.5, h: 0.25, rgba: [255, 0, 0, 255] },
+            // Half see-through blue over the red's right half.
+            Mark::Rect { x: 0.5, y: 0.5, w: 0.25, h: 0.25, rgba: [0, 0, 255, 128] },
+        ];
+        let p = paint_marks(&marks, (100, 40), (0.0, 0.0, 100.0, 40.0));
+        assert_eq!(p.at, Some((25, 20)));
+        assert_eq!((p.width, p.height), (50, 10));
+        let rgba = p.rgba.as_ref().unwrap();
+        assert_eq!(rgba[0], [255, 0, 0, 255]);
+        let mixed = rgba[49];
+        assert_eq!(mixed[3], 255);
+        assert!(mixed[0] > 120 && mixed[0] < 135 && mixed[2] > 120 && mixed[2] < 135, "{mixed:?}");
+    }
+
+    #[test]
+    fn marks_follow_the_pictures_part_and_stay_on_the_output() {
+        // The title's picture in the middle 80 of 100 columns.
+        let marks = [Mark::Rect { x: 0.0, y: 0.0, w: 2.0, h: 0.5, rgba: [0, 255, 0, 255] }];
+        let p = paint_marks(&marks, (100, 40), (10.0, 0.0, 80.0, 40.0));
+        assert_eq!(p.at, Some((10, 0)));
+        assert_eq!((p.width, p.height), (90, 20), "clipped at the output's edge");
+        // Nothing reaches the output: one clear pixel.
+        let p = paint_marks(&[Mark::Rect { x: 2.0, y: 0.0, w: 0.1, h: 0.1, rgba: [9; 4] }], (100, 40), (0.0, 0.0, 100.0, 40.0));
+        assert_eq!((p.width, p.height, p.rgba.unwrap()[0][3]), (1, 1, 0));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn text_marks_are_drawn_and_aligned() {
+        let text = |align| Mark::Text { text: "Vehicle".into(), x: 0.5, y: 0.1, size: 0.05, face: 0, rgba: [255; 4], align };
+        let (left, right) = (paint_marks(&[text(0)], (1920, 1080), (0.0, 0.0, 1920.0, 1080.0)), paint_marks(&[text(2)], (1920, 1080), (0.0, 0.0, 1920.0, 1080.0)));
+        assert_eq!(left.at.unwrap().0, 960, "left-aligned text starts at x");
+        assert_eq!(right.at.unwrap().0 + right.width, 960, "right-aligned text ends at x");
+        assert!(left.rgba.unwrap().iter().any(|p| p[3] > 200), "the glyphs cover pixels");
+    }
+}
+
+#[cfg(all(test, windows))]
+mod look {
+    /// `LARP_MARKS_OUT=<file> cargo test -p larp-gpu marks_look -- --ignored`: a menu-like set of
+    /// marks painted for 1920 x 1080, written raw (width, height as u32 LE, then RGBA).
+    #[test]
+    #[ignore]
+    fn marks_look() {
+        use super::{Mark, paint_marks};
+        let mut marks = vec![
+            Mark::Rect { x: 0.05, y: 0.1, w: 0.22, h: 0.06, rgba: [20, 110, 200, 235] },
+            Mark::Text { text: "TRAINER".into(), x: 0.16, y: 0.112, size: 0.035, face: 2, rgba: [255; 4], align: 1 },
+            Mark::Rect { x: 0.05, y: 0.16, w: 0.22, h: 0.3, rgba: [10, 10, 14, 200] },
+        ];
+        for (i, (name, value)) in [("God mode", "ON"), ("Never wanted", "OFF"), ("Spawn vehicle", ">"), ("Time of day", "12:00")]
+            .iter()
+            .enumerate()
+        {
+            let y = 0.17 + i as f32 * 0.035;
+            if i == 1 {
+                marks.push(Mark::Rect { x: 0.05, y: y - 0.004, w: 0.22, h: 0.033, rgba: [255, 255, 255, 230] });
+            }
+            let ink = if i == 1 { [10, 10, 14, 255] } else { [235, 235, 235, 255] };
+            marks.push(Mark::Text { text: (*name).into(), x: 0.06, y, size: 0.025, face: 0, rgba: ink, align: 0 });
+            marks.push(Mark::Text { text: (*value).into(), x: 0.26, y, size: 0.025, face: 1, rgba: ink, align: 2 });
+        }
+        let p = paint_marks(&marks, (1920, 1080), (0.0, 0.0, 1920.0, 1080.0));
+        let mut out = Vec::new();
+        out.extend(p.width.to_le_bytes());
+        out.extend(p.height.to_le_bytes());
+        out.extend(p.rgba.unwrap().concat());
+        std::fs::write(std::env::var("LARP_MARKS_OUT").unwrap(), out).unwrap();
     }
 }

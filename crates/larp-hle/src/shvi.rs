@@ -361,6 +361,8 @@ unsafe fn tick() {
                 CURRENT.store(usize::MAX, Ordering::Relaxed);
             }
         }
+        // What SDK plugins drew this frame, to the overlay.
+        sdk::end_frame();
         MAIN_FIBER.store(0, Ordering::Relaxed);
         if !was_fiber {
             ConvertFiberToThread();

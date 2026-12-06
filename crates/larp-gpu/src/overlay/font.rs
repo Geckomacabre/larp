@@ -194,6 +194,22 @@ pub(super) fn rasterize_unicode(
     }
 }
 
+/// A line of text drawn whole with a system face (0 Segoe UI, 1 Segoe UI
+/// Bold, 2 Bahnschrift, as installed), `height_px` pixels a line: its width,
+/// height and greyscale coverage (0..=255), cached per text, size and face.
+/// `None` on non-Windows targets, for empty text or if GDI setup fails.
+pub(super) fn line_mask(text: &str, height_px: u32, face: u8) -> Option<std::sync::Arc<(u32, u32, Vec<u8>)>> {
+    #[cfg(windows)]
+    {
+        windows_gdi::line(text, height_px, face)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (text, height_px, face);
+        None
+    }
+}
+
 #[cfg(windows)]
 mod windows_gdi {
     use std::collections::HashMap;
@@ -269,6 +285,97 @@ mod windows_gdi {
     const TRANSPARENT: i32 = 1;
     const ANTIALIASED_QUALITY: u32 = 4;
     const FW_NORMAL: i32 = 400;
+    const FW_BOLD: i32 = 700;
+
+    type LineKey = (String, u32, u8);
+    type Line = std::sync::Arc<(u32, u32, Vec<u8>)>;
+
+    /// [`super::line_mask`].
+    pub(super) fn line(text: &str, height_px: u32, face: u8) -> Option<Line> {
+        if text.is_empty() || height_px == 0 || height_px > 1024 {
+            return None;
+        }
+        static CACHE: OnceLock<Mutex<HashMap<LineKey, Line>>> = OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        let key = (text.to_owned(), height_px, face);
+        if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+            return Some(hit.clone());
+        }
+        static FACES: OnceLock<[Vec<u16>; 3]> = OnceLock::new();
+        let faces = FACES.get_or_init(|| {
+            [installed(&["Segoe UI", "Tahoma"]), installed(&["Segoe UI", "Tahoma"]), installed(&["Bahnschrift", "Segoe UI"])]
+        });
+        let family = &faces[usize::from(face.min(2))];
+        let weight = if face == 1 { FW_BOLD } else { FW_NORMAL };
+        let units: Vec<u16> = text.encode_utf16().collect();
+        let count = units.len() as i32;
+        // SAFETY: DC, DIB section and font are owned by this call and released before return.
+        let line = unsafe {
+            let dc = CreateCompatibleDC(std::ptr::null_mut());
+            if dc.is_null() {
+                return None;
+            }
+            // A positive height is the cell's (the line's), as the SDK's text size is.
+            let font = CreateFontW(height_px as i32, 0, 0, 0, weight, 0, 0, 0, 1, 0, 0, ANTIALIASED_QUALITY, 0, family.as_ptr());
+            if font.is_null() {
+                DeleteDC(dc);
+                return None;
+            }
+            let old_font = SelectObject(dc, font);
+            let mut extent = GdiSize { cx: 0, cy: 0 };
+            GetTextExtentPoint32W(dc, units.as_ptr(), count, &mut extent);
+            // A pixel either side for the smoothing past the advance.
+            let (w, h) = ((extent.cx + 2).clamp(1, 8192) as u32, (extent.cy.max(height_px as i32)).clamp(1, 2048) as u32);
+            let info = BitmapInfo {
+                header: BitmapInfoHeader {
+                    size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    width: w as i32,
+                    height: -(h as i32),
+                    planes: 1,
+                    bit_count: 32,
+                    compression: 0,
+                    size_image: 0,
+                    x_pels_per_meter: 0,
+                    y_pels_per_meter: 0,
+                    clr_used: 0,
+                    clr_important: 0,
+                },
+                colors: [0],
+            };
+            let mut bits: *mut c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(dc, &info, 0, &mut bits, std::ptr::null_mut(), 0);
+            let mut out = None;
+            if !bmp.is_null() && !bits.is_null() {
+                let old_bmp = SelectObject(dc, bmp);
+                let total = (w * h) as usize;
+                std::ptr::write_bytes(bits.cast::<u32>(), 0, total);
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, 0x00FF_FFFF);
+                TextOutW(dc, 1, 0, units.as_ptr(), count);
+                GdiFlush();
+                let raw = std::slice::from_raw_parts(bits.cast::<u32>(), total);
+                let alpha = raw
+                    .iter()
+                    .map(|&p| ((((p >> 16) & 0xFF) + 2 * ((p >> 8) & 0xFF) + (p & 0xFF)) / 4) as u8)
+                    .collect();
+                SelectObject(dc, old_bmp);
+                out = Some(std::sync::Arc::new((w, h, alpha)));
+            }
+            if !bmp.is_null() {
+                DeleteObject(bmp);
+            }
+            SelectObject(dc, old_font);
+            DeleteObject(font);
+            DeleteDC(dc);
+            out
+        }?;
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 1024 {
+            cache.clear();
+        }
+        cache.insert(key, line.clone());
+        Some(line)
+    }
 
     fn installed(families: &[&str]) -> Vec<u16> {
         let wide = |name: &str| name.encode_utf16().chain([0]).collect::<Vec<u16>>();
