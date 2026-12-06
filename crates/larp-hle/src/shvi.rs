@@ -152,6 +152,9 @@ unsafe extern "C" fn native_init(hash: u64) {
         let c = &mut *std::ptr::addr_of_mut!(CALL);
         c.hash = hash;
         c.count = 0;
+        // Zeroed, as Darner's channel gave each call fresh slots: a handler that reads past what was
+        // pushed gets 0, never the last call's handle or pointer.
+        c.args = [0; 32];
     }
 }
 
