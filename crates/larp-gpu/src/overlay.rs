@@ -245,6 +245,25 @@ pub fn hide_marks() {
     take_away(Place::Marks);
 }
 
+/// Marks not kept for this long are not drawn (their owner stopped running).
+const MARKS_KEPT_MS: u64 = 500;
+static MARKS_KEPT_AT: AtomicU64 = AtomicU64::new(0);
+
+fn now_ms() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1
+}
+
+/// The marks shown are still wanted: said each frame they are drawn for.
+pub fn keep_marks() {
+    MARKS_KEPT_AT.store(now_ms(), Ordering::Relaxed);
+}
+
+/// Whether the marks were kept lately.
+fn marks_kept() -> bool {
+    now_ms().saturating_sub(MARKS_KEPT_AT.load(Ordering::Relaxed)) < MARKS_KEPT_MS
+}
+
 /// The marks drawn for an output `width` x `height`: a picture as large as
 /// they reach, with where it stands. A mark is placed in the part of the
 /// output the title's picture is drawn in. Marks that reach nothing give a
@@ -1086,6 +1105,7 @@ mod copy {
         let buffers: Vec<ID3D12Resource> = PLACES
             .iter()
             .filter(|&&place| SLOTS[place as usize].shown.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|&&place| place != Place::Marks || super::marks_kept())
             .filter_map(|&place| record_one(host, list, back, format, texel, width, height, place))
             .collect();
         (!buffers.is_empty()).then_some(buffers)

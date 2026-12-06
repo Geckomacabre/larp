@@ -25,7 +25,7 @@
 //!   in fractions of the picture, colours `0xRRGGBBAA`, text `scale * 0.06` of the picture's height
 //!   in font 0 regular, 1 bold or 2 narrow. A frame's calls are the marks larp's overlay shows
 //!   (`larp_gpu::overlay::show_marks`): shown again when they change, at most 30 times a second,
-//!   gone in a frame without any. `UI_DISABLE_MENU_CONTROLS()` holds the title's input that
+//!   gone in a frame without any, and half a second after the ticks stop (a pause, a load). `UI_DISABLE_MENU_CONTROLS()` holds the title's input that
 //!   frame, as VI Menu's open menu does.
 //! - Not here (each answers `SHVI_E_UNSUPPORTED` or null, as the ABI lets a host): the online
 //!   guard (larp runs offline; `is_blocked` is 0), `global_ptr`, entity lists and pointers,
@@ -318,7 +318,8 @@ unsafe extern "C" fn native_call() -> *mut u64 {
                             x: f(1),
                             y: f(2),
                             size: f(3) * TEXT_SCALE,
-                            face: (c.args[4] as i32).clamp(0, 2) as u8,
+                            // An unknown font is the regular one, as in their host.
+                            face: u8::try_from(c.args[4] as i32).ok().filter(|f| *f <= 2).unwrap_or(0),
                             rgba: colour(5),
                             align: (c.args[6] as i32).clamp(0, 2) as u8,
                         });
@@ -372,6 +373,10 @@ fn mark(m: Mark) {
 pub(super) fn end_frame() {
     let marks = std::mem::take(&mut *MARKS.lock().unwrap_or_else(|e| e.into_inner()));
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
+    if !marks.is_empty() {
+        // Drawn this frame: the overlay keeps them up (it lets them go if ticks stop).
+        larp_gpu::overlay::keep_marks();
+    }
     if marks != shown.0 {
         let now = super::now_ms();
         if marks.is_empty() {
@@ -475,9 +480,9 @@ pub(super) fn key(vk: u32, down: bool) {
 }
 
 /// Gives a plugin just loaded the table if it exports `shvi_plugin_load`; false when it refused
-/// (it is then unloaded).
+/// (its SDK registrations are then dropped; it stays loaded, as a Script Hook V-style handler it
+/// registered may still point into it).
 pub(super) fn load(module: windows_sys::Win32::Foundation::HMODULE, path: &std::path::Path) -> bool {
-    use windows_sys::Win32::Foundation::FreeLibrary;
     use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
     // SAFETY: a loaded module and a NUL-terminated name.
     let Some(f) = (unsafe { GetProcAddress(module, c"shvi_plugin_load".as_ptr().cast()) }) else {
@@ -491,10 +496,7 @@ pub(super) fn load(module: windows_sys::Win32::Foundation::HMODULE, path: &std::
         return true;
     }
     // SAFETY: the module's own registrations, none started yet (scripts start at the first tick).
-    unsafe {
-        module_unregister(module.cast());
-        FreeLibrary(module);
-    }
+    unsafe { module_unregister(module.cast()) };
     false
 }
 
