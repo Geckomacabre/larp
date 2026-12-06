@@ -776,6 +776,62 @@ pub(crate) fn playstation(
     movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
 }
 
+/// The face buttons, whose back shape is the title's own plain disc.
+fn is_face(controls: &[PadControl]) -> bool {
+    matches!(
+        controls,
+        [PadControl::A | PadControl::B | PadControl::X | PadControl::Y]
+    )
+}
+
+/// `movie` with every known icon a plain disc and nothing on it.
+///
+/// A, B, X and Y keep their own disc and lose their letter. Every other icon
+/// (shoulders, triggers, sticks, the direction pad, View and Menu) has its
+/// back shape redrawn as A's disc, the same size and colour, in the middle of
+/// its cell, and its other shapes drawn empty. The hold ring the title draws
+/// around some prompts is not part of an icon and stays.
+#[cfg_attr(
+    not(any(windows, test)),
+    expect(dead_code, reason = "only the Windows hook draws the blanks")
+)]
+pub(crate) fn blank(movie: &[u8]) -> Result<Vec<u8>, Refusal> {
+    let Icons { movie, icons } = read_icons(movie)?;
+    // A's disc: the size, colour and place of every blank.
+    let (disc, disc_rgba) = icons
+        .iter()
+        .find(|(number, _)| controls(*number) == Some(&[PadControl::A][..]))
+        .and_then(|(_, shapes)| look(&movie, *shapes.first()?))
+        .map(|(room, rgba)| ((room[2] - room[0]).min(room[3] - room[1]), rgba))
+        .ok_or(Refusal::NothingDrawn)?;
+    let empty = |shape: u16| gfx::shape(shape, disc_rgba, &[]);
+    let bodies: Vec<ShapeBody> = icons
+        .iter()
+        .filter_map(|(number, shapes)| {
+            let controls = controls(*number)?;
+            let [back, rest @ ..] = shapes.as_slice() else {
+                return None;
+            };
+            let mut bodies = Vec::with_capacity(shapes.len());
+            if !is_face(controls) {
+                bodies.push(gfx::shape(
+                    *back,
+                    disc_rgba,
+                    &rounded(&[circle(CELL_MIDDLE, disc / 2.0, true)]),
+                )?);
+            }
+            bodies.extend(rest.iter().map(|&shape| empty(shape)).collect::<Option<Vec<_>>>()?);
+            Some(bodies)
+        })
+        .flatten()
+        .collect();
+    if bodies.is_empty() {
+        return Err(Refusal::NothingDrawn);
+    }
+    tracing::info!(icons = icons.len(), disc, rgba = ?disc_rgba, "prompts: blank discs");
+    movie.replace_shapes(&bodies).ok_or(Refusal::Unreadable)
+}
+
 #[cfg(test)]
 mod tests {
     use larp_core::pad::PadControl;
@@ -784,7 +840,7 @@ mod tests {
     use super::super::fixtures::{icon_movie, known_icons};
     use super::super::{Glyph, ICONS, Refusal, controls};
     use super::{
-        Redraw, Symbol, Twips, arrow, inset, options, playstation, polygon, redraw, ring,
+        Redraw, Symbol, Twips, arrow, blank, inset, options, playstation, polygon, redraw, ring,
         rounded, rounded_box, symbol, tag_fill, touchpad, triangle_corners, turning,
     };
 
@@ -902,6 +958,61 @@ mod tests {
             look(&redrawn, front(PadControl::A)).unwrap().rgba,
             Some(LETTERS)
         );
+    }
+
+    #[test]
+    fn blank_leaves_every_icon_a_plain_disc_with_nothing_on_it() {
+        let original = title_like();
+
+        let redrawn = blank(&original).unwrap();
+
+        let point = |x, y| Point { x, y };
+        let nothing = (point(0, 0), point(0, 0));
+        for (number, shapes) in known_icons() {
+            let back = shapes[0];
+            let face = matches!(
+                controls(number),
+                Some([PadControl::A | PadControl::B | PadControl::X | PadControl::Y])
+            );
+            let disc = look(&redrawn, back).unwrap();
+            if face {
+                // The title's own disc, untouched.
+                assert_eq!(Some(disc), look(&original, back), "icon {number}");
+            } else {
+                // A's disc (the fixture's frame fills the cell), in its colour.
+                assert_eq!((disc.low, disc.high), (point(0, 0), point(1280, 1280)), "icon {number}");
+                assert_eq!(disc.rgba, Some(WHITE), "icon {number}");
+            }
+            for &shape in &shapes[1..] {
+                let gone = look(&redrawn, shape).unwrap();
+                assert_eq!((gone.low, gone.high), nothing, "icon {number} shape {shape}");
+            }
+        }
+    }
+
+    #[test]
+    fn blank_discs_are_as_large_as_as_disc_in_the_middle_of_the_cell() {
+        // A's frame a 1000-twip disc in the middle of its cell.
+        let a = front(PadControl::A) - 2;
+        let original = {
+            let movie = title_like();
+            let parsed = Movie::parse(&movie).unwrap();
+            parsed
+                .replace_shapes(&[solid(a, LETTERS, [140, 140, 1140, 1140])])
+                .unwrap()
+        };
+
+        let redrawn = blank(&original).unwrap();
+
+        let disc = look(&redrawn, front(PadControl::RightTrigger) - 2).unwrap();
+        let point = |x, y| Point { x, y };
+        assert_eq!((disc.low, disc.high), (point(140, 140), point(1140, 1140)));
+        assert_eq!(disc.rgba, Some(LETTERS));
+    }
+
+    #[test]
+    fn blank_refuses_a_movie_that_is_not_the_icon_movie() {
+        assert!(blank(b"not a movie").is_err());
     }
 
     #[test]

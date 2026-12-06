@@ -5,7 +5,8 @@
 //! an icon number, and has icons for gamepad controls only. [`key_caps`]
 //! redraws that movie: each icon becomes the key that the keyboard's stand-in
 //! gamepad binds to the icon's control. [`playstation`] redraws the letters
-//! of the buttons as a PlayStation pad's symbols. [`hook`] hands the redrawn
+//! of the buttons as a PlayStation pad's symbols, or blanks every button to
+//! a plain disc. [`hook`] hands the redrawn
 //! movie to the title. The movie is recognised by its structure, and nothing
 //! of it is kept here. Prompts do not follow rebinding or a device change,
 //! and the title's animated prompts keep their own pictures.
@@ -34,6 +35,9 @@ pub enum Style {
     KeyCaps,
     /// A PlayStation pad's symbols, in the title's own button frames.
     PlayStation,
+    /// Every button a plain disc with nothing on it: the prompt's words
+    /// stay, the button they name is not shown.
+    Blank,
 }
 
 impl Style {
@@ -50,6 +54,7 @@ impl Style {
         match self {
             Self::KeyCaps => key_caps(movie, glyph),
             Self::PlayStation => playstation::playstation(movie, glyph),
+            Self::Blank => playstation::blank(movie),
         }
     }
 }
