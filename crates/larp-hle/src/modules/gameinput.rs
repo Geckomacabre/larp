@@ -818,6 +818,9 @@ impl State {
         let typed = if mapped { fallback(&keys) } else { PadState::default() };
         let capture = mapped && mouse::mouse_captured();
         let fallback = (!any_pad).then(PadState::default);
+        // A plugin's presses (larp API version 3) on every pad, after the hold above: the menu
+        // that presses them has let go of input by then.
+        let pressed = script_menu::pressed();
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -825,7 +828,10 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys));
+            let pad = pad.map(|p| with_keys(p, &keys)).map(|mut p| {
+                p.buttons |= pressed;
+                p
+            });
             self.update(devices, slot, pad.map(Value::Pad), now, &mut events);
         }
         self.update(devices, KEYBOARD, Some(Value::Keys(keys)), now, &mut events);
@@ -1716,6 +1722,38 @@ pub(crate) mod script_menu {
     pub fn holds() -> bool {
         let at = OPEN_AT.load(Ordering::Relaxed);
         at != 0 && now_ms().saturating_sub(at) < 1000
+    }
+
+    /// Buttons a plugin presses (larp API version 3), and when it last said so.
+    static PRESS: AtomicU32 = AtomicU32::new(0);
+    static PRESS_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// The plugin presses `buttons` (GameInput bits) until it says otherwise; 0 lets go.
+    pub fn press(buttons: u32) {
+        PRESS_AT.store(if buttons == 0 { 0 } else { now_ms() }, Ordering::Relaxed);
+        PRESS.store(buttons, Ordering::Relaxed);
+    }
+
+    /// The buttons a plugin presses now: none once a second passed without it saying so again
+    /// (a plugin gone or stuck lets go by itself).
+    pub fn pressed() -> u32 {
+        let at = PRESS_AT.load(Ordering::Relaxed);
+        if at != 0 && now_ms().saturating_sub(at) < 1000 {
+            PRESS.load(Ordering::Relaxed)
+        } else {
+            0
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn a_press_holds_until_let_go() {
+            super::press(0x400 | 0x40);
+            assert_eq!(super::pressed(), 0x440);
+            super::press(0);
+            assert_eq!(super::pressed(), 0);
+        }
     }
 }
 
