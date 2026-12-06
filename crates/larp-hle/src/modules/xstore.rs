@@ -141,18 +141,54 @@ extern "system" fn license_for_package_async(
     let ours = text(package).is_some_and(|p| p == xpackage::identifier());
     license_for(ours, block)
 }
-/// The user owns no durables: their licences are not valid.
+/// The store ids of the add-ons the user owns, from `LARP_STORE_OWNED=<ids, comma separated>` (off by default: none).
+/// Ported from the VX layer's `VICTORY_STORE_OWNED`. Aliases: `ultimate` = 9PN4LLBR8RCH (the edition's bonus,
+/// entitlement "specialedition"), `preorder` = 9PLVSSH8849X ("preorderpack"), `all` = both: the two durables the
+/// title asks about; their content is in the base package.
+fn owned_durables(list: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for id in list.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        match id.to_ascii_lowercase().as_str() {
+            "ultimate" => out.push("9PN4LLBR8RCH".to_owned()),
+            "preorder" => out.push("9PLVSSH8849X".to_owned()),
+            "all" => out.extend(["9PN4LLBR8RCH".to_owned(), "9PLVSSH8849X".to_owned()]),
+            _ => out.push(id.to_ascii_uppercase()),
+        }
+    }
+    out
+}
+fn owns_durable(store_id: &str) -> bool {
+    static OWNED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    OWNED
+        .get_or_init(|| owned_durables(&std::env::var("LARP_STORE_OWNED").unwrap_or_default()))
+        .iter()
+        .any(|id| id.eq_ignore_ascii_case(store_id))
+}
+/// A durable's licence: valid only for those `LARP_STORE_OWNED` names (none by default).
 extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
     block: *mut AsyncBlock,
 ) -> HRESULT {
-    tracing::debug!(
-        store_id = text(store_id).unwrap_or_default(),
-        "store: durable not owned"
-    );
-    license_for(false, block)
+    let id = text(store_id).unwrap_or_default();
+    let owned = owns_durable(&id);
+    if owned {
+        tracing::info!(store_id = id.as_str(), "store: durable owned (LARP_STORE_OWNED)");
+    } else {
+        tracing::info!(store_id = id.as_str(), "store: durable not owned");
+    }
+    license_for(owned, block)
+}
+
+#[cfg(test)]
+mod owned_tests {
+    #[test]
+    fn owned_durables_aliases() {
+        assert_eq!(super::owned_durables(""), Vec::<String>::new());
+        assert_eq!(super::owned_durables("ultimate"), vec!["9PN4LLBR8RCH"]);
+        assert_eq!(super::owned_durables(" all ,9abc"), vec!["9PN4LLBR8RCH", "9PLVSSH8849X", "9ABC"]);
+    }
 }
 extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
