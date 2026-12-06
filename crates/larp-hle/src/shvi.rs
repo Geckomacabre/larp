@@ -30,7 +30,11 @@
 //! A plugin that exports `larp_set_host` is also given [`LARP_API`]: larp's
 //! own additions for a mod menu (a panel drawn by the layer's overlay at a
 //! side of the picture and one in the bottom right corner, the title's input
-//! held while the menu is open, the host pads' buttons).
+//! held while the menu is open, the host pads' buttons) and, from version 2,
+//! the title's own script wrappers that create peds, objects and vehicles
+//! ([`script`]: what the async natives need and a plugin cannot give them).
+
+mod script;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -437,8 +441,8 @@ pub static API: Api = Api {
 // ---------------------------------------------------------------------------------------------
 // Larp's additions for plugins: a menu drawn by the layer's overlay
 
-/// Version of [`LarpApi`].
-pub const LARP_API_VERSION: u32 = 1;
+/// Version of [`LarpApi`] (2: `script_call`, `script_unpin`).
+pub const LARP_API_VERSION: u32 = 2;
 
 /// The table given to a plugin that exports `larp_set_host(const LarpApi*) -> int`, right after
 /// it loads: what a mod menu needs that Script Hook VI has not (VI Menu, `vimenu.asi`). Fields are
@@ -460,6 +464,11 @@ pub struct LarpApi {
     pub hold_input: unsafe extern "C" fn(i32),
     /// The host pads' buttons (GameInput's bits), all pads together, read even while held.
     pub pad_buttons: unsafe extern "C" fn() -> u32,
+    /// Version 2. `script_call(program, offset, args, argc, ret, retc, pin) -> status`: one of the
+    /// title's script wrappers ([`script::script_call`]); the plugin script waits a tick or more.
+    pub script_call: unsafe extern "C" fn(u32, u32, *const u64, u32, *mut u64, u32, *mut u64) -> i32,
+    /// Version 2. `script_unpin(pin) -> status`: lets go of a task `script_call` pinned.
+    pub script_unpin: unsafe extern "C" fn(u64) -> i32,
 }
 
 /// A panel from its text form: a row a line, its first character the band (`H` a head, `T` a
@@ -576,6 +585,8 @@ pub static LARP_API: LarpApi = LarpApi {
     hud_hide,
     hold_input,
     pad_buttons,
+    script_call: script::script_call,
+    script_unpin: script::script_unpin,
 };
 
 fn wide_nul(p: &std::path::Path) -> Vec<u16> {
@@ -661,6 +672,8 @@ pub unsafe fn install(base: usize, size: usize) {
         tracing::warn!(error = %e, "shvi: native call site not hooked: not installed");
         return;
     }
+    // SAFETY: the caller's promise.
+    unsafe { script::install(base, size) };
     let plugins = load_plugins();
     READY.store(true, Ordering::Release);
     println!("mods           Script Hook VI on: {plugins} plugin script(s) from {} (LARP_SHVI)", folder().display());

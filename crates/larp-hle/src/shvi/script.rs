@@ -1,0 +1,698 @@
+//! Script functions for plugins ([`super::LarpApi`] version 2): the title's own script wrappers that
+//! create a ped, an object or a vehicle, run the way chiev-vi found works on this build
+//! (github.com/Lechefdev/chiev-vi, GPL-3.0: docs/TRAINER.md section 5, src/games/gta6/gta6_profile.cpp;
+//! its build key, PE timestamp 1794606036, is larp's b99f876b...).
+//!
+//! The title's async natives build a script Task from their last argument, a `Task<T>` type of the
+//! calling script program. A plugin has none, and a made-up one crashes the game in its allocator moments
+//! later (VI Menu's Strip, 2026-12-06). The title's "native" script program (0x48391B87) has wrappers that
+//! pass the right type themselves. chiev-vi calls them:
+//! - through the title's `script_call(thread, fn, argc, args, ret, retc)`, on a script thread borrowed
+//!   right after the game's outermost `script_call` on it returned (its VM idle then), the thread's state
+//!   byte set to running first (else the VM returns at once);
+//! - under script heap 2 (the engine's own enter and leave): the task is a pooled type, and the heap a
+//!   worker thread happens to be under may have no pool for it;
+//! - with the task held by a strong (table 2) GC handle, through the engine's own pin helper: the async
+//!   natives register their task only weakly, so it is reclaimed within a tick and the creation with it.
+//!
+//! Here a plugin's fiber asks ([`script_call`]) and waits. The entry hook on `script_call`
+//! ([`at_script_call`]) takes the return of the next outermost call on the owner thread
+//! ([`callhook::after_stub`]); there ([`after_script_call`]) the request runs, its task is pinned at once,
+//! and the fiber reads the result on its next tick. The thread's state byte, stack top and frame are put
+//! back as they were.
+//!
+//! Only these run, in program 0x48391B87 (its code size checked): the ped wrapper (`func_018247`, 13
+//! cells, its 35 bytes checked), the object wrapper (`func_01BE38`, 10 cells) and a vehicle wrapper
+//! ([`VEHICLE`], 13 cells) built from the ped wrapper with two operands re-encoded (the closed
+//! `Task<Vehicle>` type 0xAFA and `VI_CREATE_VEHICLE_ASYNC`), placed in a page of ours beside the
+//! program's code: the title's code is not changed. Larp has no structured exception handling, so a
+//! fault here is a crash, not an error code: everything is checked before a call instead.
+
+use std::cell::Cell;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use larp_loader::callhook::{self, Regs};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_FREE, MEM_RELEASE, MEM_RESERVE, MEMORY_BASIC_INFORMATION, PAGE_READONLY, PAGE_READWRITE,
+    VirtualAlloc, VirtualFree, VirtualProtect, VirtualQuery,
+};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+
+/// Done.
+pub const OK: i32 = 0;
+/// Not now: not called from a plugin script's tick, or no script thread took the request in 3 s.
+pub const NOT_READY: i32 = -1;
+/// Not this call, or not this build (a check failed); nothing was called.
+pub const UNSUPPORTED: i32 = -2;
+/// A null pointer for cells that were asked for.
+pub const INVALID: i32 = -3;
+/// The call ran but the function did not return (the thread was put back as it was).
+pub const FAILED: i32 = -4;
+
+/// `script_call(thread, fn*, argc, args*, ret*, retc)`; the first 21 bytes, up to its TLS read.
+const SCRIPT_CALL: usize = 0x3de_1f10;
+const SCRIPT_CALL_HEAD: [u8; 21] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48, 0x8B, 0x41, 0x08,
+    0x48, 0x89, 0xCE,
+];
+/// The pushes the entry hook replays: whole, position-independent instructions.
+const SCRIPT_CALL_PROLOGUE: usize = 10;
+/// Script heap enter `(saved*, index)` and leave `(saved*)`.
+const HEAP_ENTER: usize = 0x64_4b10;
+const HEAP_ENTER_HEAD: [u8; 18] =
+    [0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x89, 0xD7];
+const HEAP_LEAVE: usize = 0x64_4920;
+const HEAP_LEAVE_HEAD: [u8; 13] = [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28];
+/// The engine's strong handle for a script object: pin `(holder[4], object)`, unpin `(holder[4])`.
+const PIN: usize = 0x381_a110;
+const PIN_HEAD: [u8; 16] =
+    [0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x38, 0x48, 0x89, 0xD7];
+const UNPIN: usize = 0x205_d410;
+const UNPIN_HEAD: [u8; 19] = [
+    0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x83, 0x39, 0x00, 0x48, 0x89, 0xCE,
+];
+/// The heap the calls run under (chiev-vi's default for this build).
+const HEAP: u32 = 2;
+
+/// The title's "native" script program, and its code size on this build.
+pub const NATIVE_PROGRAM: u32 = 0x4839_1B87;
+const NATIVE_CODE_SIZE: u32 = 0x3_0528;
+/// `func_018247(model, position (2 cells), heading, 3 flags, 2 cells, int, flag, 2 cells) -> Task`.
+pub const PED: u32 = 0x1_8247;
+/// `func_01BE38(model, position (2 cells), 2 flags, 1 cell, 2 flags, int, cancellation token) -> Task`.
+pub const OBJECT: u32 = 0x1_BE38;
+/// Not an offset: the vehicle wrapper built here (13 cells: the 96-byte request and a cancellation token).
+pub const VEHICLE: u32 = 0xFFFF_FF01;
+
+/// The ped wrapper's bytecode: copies 13 caller cells, appends its closed task type, calls a 14-cell native.
+const PED_WRAPPER: [u8; 35] = [
+    0x37, 0xAB, 0x95, 0x7A, 0x08, 0xB0, 0x17, 0xE0, 0x5E, 0xA4, 0xEB, 0x85, 0xC2, 0x1C, 0xE0, 0xAB, 0x9D, 0xAA, 0x66,
+    0x33, 0x47, 0x96, 0x6D, 0xA7, 0xB6, 0x1F, 0xCD, 0x35, 0xA8, 0x8B, 0x22, 0x47, 0xB5, 0x8D, 0xE6,
+];
+/// The VM's operand key (first block) and per-byte multiplier on this build.
+const OPERAND_KEY: [u8; 4] = [0x85, 0x94, 0xA7, 0xB6];
+const OPERAND_MUL: u8 = 0x65;
+/// `Task<Vehicle>` in program 0x48391B87, and `VI_CREATE_VEHICLE_ASYNC`'s handler offset.
+const VEHICLE_TASK_TYPE: u32 = 0xAFA;
+const VEHICLE_NATIVE: u32 = 0x4A8_0260;
+const TYPE_STRIDE: usize = 136;
+
+// Script thread: state byte (1 running, 2 returned), root program, current frame, call depth, stack top.
+const THREAD_STATE: usize = 0x10;
+const THREAD_ROOT: usize = 0x20;
+const THREAD_FRAME: usize = 0x48;
+const THREAD_DEPTH: usize = 0x60;
+const THREAD_TOP: usize = 0x90;
+// Program: name hash, type count and records, code, code size, imports.
+const PROGRAM_NAME: usize = 0x10;
+const PROGRAM_TYPE_COUNT: usize = 0x2C;
+const PROGRAM_TYPES: usize = 0x30;
+const PROGRAM_CODE: usize = 0xE8;
+const PROGRAM_CODE_SIZE: usize = 0xF8;
+const PROGRAM_IMPORT_COUNT: usize = 0x144;
+const PROGRAM_IMPORTS: usize = 0x148;
+/// The title's thread block: the script thread running now (script_call saves and restores it).
+const TLS_SCRIPT_THREAD: usize = 0x1478;
+
+static READY: AtomicBool = AtomicBool::new(false);
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// The stub an armed `script_call` returns to.
+static STUB: AtomicUsize = AtomicUsize::new(0);
+/// A request waits, or unpins do: the hook arms.
+static WORK: AtomicBool = AtomicBool::new(false);
+static LOGGED: AtomicU32 = AtomicU32::new(0);
+
+#[derive(Clone, Copy)]
+struct Request {
+    program: u32,
+    offset: u32,
+    args: [u64; 16],
+    argc: u32,
+    retc: u32,
+    pin: bool,
+    done: bool,
+    status: i32,
+    ret: [u64; 4],
+    pin_id: u64,
+}
+
+/// The one request in flight (fibers take turns).
+static REQUEST: Mutex<Option<Request>> = Mutex::new(None);
+static UNPINS: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// Inside our own call: the hook leaves script_call alone.
+    static SERVICING: Cell<bool> = const { Cell::new(false) };
+    /// A script_call's return is ours: its real return address and thread.
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static SAVED_RET: Cell<u64> = const { Cell::new(0) };
+    static SAVED_THREAD: Cell<usize> = const { Cell::new(0) };
+}
+
+fn read<T: Copy>(at: usize) -> T {
+    // SAFETY: callers pass addresses inside live title objects (checked non-null first).
+    unsafe { (at as *const T).read_unaligned() }
+}
+
+/// The title's thread block on this thread (`[gs:58h][index]`), 0 if none.
+fn tls_block() -> usize {
+    let Some(index) = larp_loader::title_tls_index() else { return 0 };
+    let array: usize;
+    // SAFETY: reads this thread's TEB.
+    unsafe { std::arch::asm!("mov {}, gs:[0x58]", out(reg) array, options(nostack, readonly, preserves_flags)) };
+    if array == 0 { 0 } else { read::<usize>(array + index as usize * 8) }
+}
+
+/// No script function runs on this OS thread now: the current script thread (if any) is in no
+/// script_call. `thread`, if given, is about to be called and must be in none either.
+fn idle(thread: usize) -> bool {
+    let block = tls_block();
+    if block == 0 {
+        return false;
+    }
+    let cur = read::<usize>(block + TLS_SCRIPT_THREAD);
+    (cur == 0 || read::<u32>(cur + THREAD_DEPTH) == 0) && (thread == 0 || read::<u32>(thread + THREAD_DEPTH) == 0)
+}
+
+/// Before each of the title's `script_call`s (the entry hook): on the owner thread, while work waits,
+/// an outermost call's return is taken.
+unsafe extern "C" fn at_script_call(regs: *mut Regs) {
+    if !WORK.load(Ordering::Relaxed) || SERVICING.get() || ARMED.get() {
+        return;
+    }
+    // SAFETY: plain query.
+    if unsafe { GetCurrentThreadId() } != super::OWNER.load(Ordering::Relaxed) {
+        return;
+    }
+    // SAFETY: the thunk's saved registers.
+    let r = unsafe { &mut *regs };
+    let thread = r.rcx as usize;
+    if thread == 0 || !idle(thread) {
+        return;
+    }
+    SAVED_RET.set(r.ret);
+    SAVED_THREAD.set(thread);
+    ARMED.set(true);
+    r.ret = STUB.load(Ordering::Relaxed) as u64;
+}
+
+/// Where an armed `script_call` returns: the request runs here.
+unsafe extern "C" fn after_script_call(_rax: u64, slot: *mut u64) {
+    // SAFETY: the stub's slot for the real return address.
+    unsafe { *slot = SAVED_RET.get() };
+    ARMED.set(false);
+    let thread = SAVED_THREAD.get();
+    if idle(thread) {
+        SERVICING.set(true);
+        // SAFETY: on the owner thread, the borrowed script thread idle.
+        unsafe { service(thread) };
+        SERVICING.set(false);
+    }
+}
+
+unsafe fn service(thread: usize) {
+    let unpins = std::mem::take(&mut *UNPINS.lock().unwrap_or_else(|e| e.into_inner()));
+    for pin in unpins {
+        // SAFETY: on the owner thread, outside any script function.
+        unsafe { unpin_now(pin) };
+    }
+    let waiting = *REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(q) = waiting.filter(|q| !q.done) {
+        // SAFETY: as above.
+        if let Some((status, ret, pin_id)) = unsafe { run(thread, &q) } {
+            if let Some(r) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+                r.done = true;
+                r.status = status;
+                r.ret = ret;
+                r.pin_id = pin_id;
+            }
+        }
+    }
+    let pending = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|r| !r.done);
+    WORK.store(pending || !UNPINS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+}
+
+/// `program` as linked into the script thread (its root program or one of its imports).
+fn find_program(thread: usize, program: u32) -> Option<usize> {
+    let root = read::<usize>(thread + THREAD_ROOT);
+    if root == 0 {
+        return None;
+    }
+    if read::<u32>(root + PROGRAM_NAME) == program {
+        return Some(root);
+    }
+    let count = read::<u32>(root + PROGRAM_IMPORT_COUNT);
+    let imports = read::<usize>(root + PROGRAM_IMPORTS);
+    if imports == 0 || count > 4096 {
+        return None;
+    }
+    (0..count as usize).map(|i| imports + 24 * i).find_map(|e| {
+        let p = read::<usize>(e);
+        (p != 0 && read::<u32>(e + 8) == program && read::<u32>(p + PROGRAM_NAME) == program).then_some(p)
+    })
+}
+
+#[repr(C)]
+struct FnRef {
+    offset: u32,
+    pad: u32,
+    program: usize,
+}
+
+#[repr(C, align(64))]
+struct HeapSave([u32; 16]);
+
+/// Runs `q` on `thread`; `None` leaves it waiting (this thread does not link the program).
+unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
+    let base = BASE.load(Ordering::Relaxed);
+    let program = find_program(thread, q.program)?;
+    let n = LOGGED.fetch_add(1, Ordering::Relaxed);
+    let code = read::<usize>(program + PROGRAM_CODE);
+    let size = read::<u32>(program + PROGRAM_CODE_SIZE);
+    if code == 0 || size != NATIVE_CODE_SIZE {
+        tracing::warn!(code = format_args!("{code:#x}"), size = format_args!("{size:#x}"), "shvi: script call refused: program 0x48391B87 is not as this build has it");
+        return Some((UNSUPPORTED, [0; 4], 0));
+    }
+    if q.offset == PED || q.offset == VEHICLE {
+        // SAFETY: inside the program's code (PED + 35 < its size).
+        let donor = unsafe { std::slice::from_raw_parts((code + PED as usize) as *const u8, PED_WRAPPER.len()) };
+        if donor != PED_WRAPPER {
+            tracing::warn!(bytes = ?donor, "shvi: script call refused: the ped wrapper's bytes differ");
+            return Some((UNSUPPORTED, [0; 4], 0));
+        }
+    }
+    let offset = if q.offset == VEHICLE {
+        match vehicle_offset(program, code) {
+            Some(o) => o,
+            None => return Some((UNSUPPORTED, [0; 4], 0)),
+        }
+    } else {
+        q.offset
+    };
+    let state = read::<u8>(thread + THREAD_STATE);
+    let top = read::<usize>(thread + THREAD_TOP);
+    let frame = read::<usize>(thread + THREAD_FRAME);
+    let f = FnRef { offset, pad: 0, program };
+    let mut ret = [0u64; 4];
+    let mut saved = HeapSave([0; 16]);
+    // SAFETY: the title's functions (bytes checked at install), called as the engine calls them; the
+    // thread idle and owned by this OS thread's current script scope.
+    unsafe {
+        let enter: extern "system" fn(*mut u32, u32) -> *mut u32 = std::mem::transmute(base + HEAP_ENTER);
+        let leave: extern "system" fn(*mut u32) -> i64 = std::mem::transmute(base + HEAP_LEAVE);
+        let call: extern "system" fn(usize, *const FnRef, u32, *const u64, *mut u64, u32) -> i64 =
+            std::mem::transmute(base + SCRIPT_CALL);
+        enter(saved.0.as_mut_ptr(), HEAP);
+        ((thread + THREAD_STATE) as *mut u8).write(1);
+        call(thread, &f, q.argc, q.args.as_ptr(), ret.as_mut_ptr(), q.retc);
+        leave(saved.0.as_mut_ptr());
+    }
+    let after = read::<u8>(thread + THREAD_STATE);
+    let (top2, frame2) = (read::<usize>(thread + THREAD_TOP), read::<usize>(thread + THREAD_FRAME));
+    // SAFETY: the thread's own fields, put back as the game's call left them.
+    unsafe {
+        if top2 != top || frame2 != frame {
+            tracing::warn!(top, top2, frame, frame2, "shvi: a script call left the thread's stack moved: put back");
+            ((thread + THREAD_TOP) as *mut usize).write(top);
+            ((thread + THREAD_FRAME) as *mut usize).write(frame);
+        }
+        ((thread + THREAD_STATE) as *mut u8).write(state);
+    }
+    if after != 2 {
+        tracing::warn!(after, "shvi: a script call did not return");
+        return Some((FAILED, [0; 4], 0));
+    }
+    let task = ret[0] as usize;
+    let pin_id = if q.pin && task > 0x10000 {
+        // SAFETY: on the owner thread, outside any script function; a live task just returned.
+        unsafe { pin_now(task) }
+    } else {
+        0
+    };
+    if n < 24 {
+        let (status, made) =
+            if task > 0x10000 { (read::<u8>(task + 0x12), [read::<u64>(task + 0x28), read::<u64>(task + 0x30)]) } else { (0, [0, 0]) };
+        tracing::info!(
+            offset = format_args!("{:#x}", q.offset),
+            run_at = format_args!("{offset:#x}"),
+            thread = format_args!("{thread:#x}"),
+            state,
+            task = format_args!("{task:#x}"),
+            status,
+            made = format_args!("{:x}:{:x}", made[0], made[1]),
+            pin_id,
+            "shvi: script call ran (program 0x48391B87, heap 2)"
+        );
+    }
+    Some((OK, ret, pin_id))
+}
+
+// ---------------------------------------------------------------------------------------------
+// The vehicle wrapper
+
+fn encode(bytes: &mut [u8; 35], at: usize, value: u32) {
+    for i in 0..4 {
+        bytes[at + 2 + i] = ((value >> (8 * i)) as u8).wrapping_mul(OPERAND_MUL) ^ OPERAND_KEY[i];
+    }
+}
+
+/// The ped wrapper with its task type and native changed to the vehicle's.
+fn vehicle_wrapper() -> [u8; 35] {
+    let mut b = PED_WRAPPER;
+    encode(&mut b, 19, VEHICLE_TASK_TYPE);
+    encode(&mut b, 25, VEHICLE_NATIVE);
+    b
+}
+
+/// Type 0xAFA of the program is the closed `Task<T>` the vehicle wrapper names.
+fn vehicle_task_type_ok(program: usize) -> bool {
+    let count = read::<u32>(program + PROGRAM_TYPE_COUNT);
+    let types = read::<usize>(program + PROGRAM_TYPES);
+    if types == 0 || count <= VEHICLE_TASK_TYPE {
+        return false;
+    }
+    let record = types + VEHICLE_TASK_TYPE as usize * TYPE_STRIDE;
+    let base = read::<usize>(record + 0x20);
+    base != 0
+        && read::<u32>(record + 0x1C) == VEHICLE_TASK_TYPE
+        && read::<u32>(record + 0x34) == 0x8000_002F
+        && read::<u32>(base + 0x1C) == 0x8000_002E
+}
+
+/// The vehicle wrapper's offset from the program's code: in a page of ours within 4 GiB after it, else
+/// in the zero tail of the committed view that ends the program.
+fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
+    static PLACED: Mutex<Option<(usize, u32)>> = Mutex::new(None);
+    let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((c, o)) = *placed
+        && c == code
+    {
+        return Some(o);
+    }
+    if !vehicle_task_type_ok(program) {
+        tracing::warn!("shvi: vehicle wrapper not made: the program's task type 0xAFA is not as expected");
+        return None;
+    }
+    let bytes = vehicle_wrapper();
+    // Windows on x64: 64 KiB allocation granularity, 4 KiB pages.
+    let (gran, page) = (0x1_0000usize, 0x1000usize);
+    let end = code + u32::MAX as usize;
+    let mut at = (code + NATIVE_CODE_SIZE as usize + gran - 1) & !(gran - 1);
+    while at < end && end - at >= page {
+        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: plain query.
+        if unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)) } == 0 {
+            break;
+        }
+        if m.State == MEM_FREE {
+            // SAFETY: a free range; ours once allocated.
+            let stub = unsafe { VirtualAlloc(at as _, page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) } as usize;
+            if stub != 0 {
+                if stub < code || stub - code > u32::MAX as usize {
+                    // SAFETY: ours.
+                    unsafe { VirtualFree(stub as _, 0, MEM_RELEASE) };
+                    break;
+                }
+                let mut old = 0;
+                // SAFETY: our page.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub as *mut u8, bytes.len());
+                    VirtualProtect(stub as _, page, PAGE_READONLY, &mut old);
+                }
+                let o = (stub - code) as u32;
+                *placed = Some((code, o));
+                tracing::info!(offset = format_args!("{o:#x}"), "shvi: vehicle wrapper made in a page of ours");
+                return Some(o);
+            }
+        }
+        let next = m.BaseAddress as usize + m.RegionSize;
+        if next <= at {
+            break;
+        }
+        at = (next + gran - 1) & !(gran - 1);
+    }
+    // The tail of the program's last committed view: it and 4 KiB before it must be zero (or ours).
+    let imports = read::<usize>(program + PROGRAM_IMPORTS);
+    let count = read::<u32>(program + PROGRAM_IMPORT_COUNT) as usize;
+    let mut last = code + NATIVE_CODE_SIZE as usize;
+    if imports > last && count < 4096 {
+        last = last.max(imports + count * 24);
+    }
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: plain query.
+    if unsafe { VirtualQuery(last as _, &mut m, std::mem::size_of_val(&m)) } == 0
+        || m.State != MEM_COMMIT
+        || m.Protect != PAGE_READWRITE
+    {
+        tracing::warn!("shvi: vehicle wrapper not made: no free page near the code and no usable tail");
+        return None;
+    }
+    let stub = m.BaseAddress as usize + m.RegionSize - 0x100;
+    if stub < last + 0x1000 || stub - code > u32::MAX as usize {
+        tracing::warn!("shvi: vehicle wrapper not made: the program's tail is too short");
+        return None;
+    }
+    // SAFETY: committed read-write memory of the view (queried above).
+    let room = unsafe { std::slice::from_raw_parts((stub - 0x1000) as *const u8, 0x1000 + bytes.len()) };
+    let ours = room[0x1000..] == bytes;
+    if !ours && room.iter().any(|&b| b != 0) {
+        tracing::warn!("shvi: vehicle wrapper not made: the program's tail is in use");
+        return None;
+    }
+    if !ours {
+        // SAFETY: as above.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub as *mut u8, bytes.len()) };
+    }
+    let o = (stub - code) as u32;
+    tracing::info!(offset = format_args!("{o:#x}"), "shvi: vehicle wrapper made in the program's tail");
+    // Not kept: checked again on every call.
+    Some(o)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Pins
+
+/// What the pin helper fills: `{handle, instance id, registration, second handle}`. Kept in place.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+struct Holder([u32; 4]);
+const PINS: usize = 256;
+static mut HOLDERS: [Holder; PINS] = [Holder([0; 4]); PINS];
+static mut PIN_USED: [bool; PINS] = [false; PINS];
+
+/// A strong handle on `object` for the current script instance; its id (1..=256), 0 if none.
+unsafe fn pin_now(object: usize) -> u64 {
+    let block = tls_block();
+    if block == 0 || read::<usize>(block + TLS_SCRIPT_THREAD) == 0 {
+        tracing::warn!("shvi: task not pinned: no script instance on this thread");
+        return 0;
+    }
+    // SAFETY: the holders are touched only here and in unpin_now, both on the owner thread in service.
+    let (holders, used) = unsafe { (&mut *std::ptr::addr_of_mut!(HOLDERS), &mut *std::ptr::addr_of_mut!(PIN_USED)) };
+    let Some(i) = used.iter().position(|&u| !u) else {
+        tracing::warn!("shvi: task not pinned: all {PINS} pins taken");
+        return 0;
+    };
+    let h = &mut holders[i];
+    *h = Holder([0; 4]);
+    let base = BASE.load(Ordering::Relaxed);
+    // SAFETY: the title's helpers (bytes checked at install).
+    unsafe {
+        let pin: extern "system" fn(*mut u32, u64) -> u8 = std::mem::transmute(base + PIN);
+        pin(h.0.as_mut_ptr(), object as u64);
+        if h.0[0] == 0 || h.0[0] & 0xF != 2 {
+            tracing::warn!(handle = format_args!("{:#x}", h.0[0]), "shvi: task not pinned: no table-2 handle");
+            if h.0[0] != 0 {
+                let unpin: extern "system" fn(*mut u32) -> i64 = std::mem::transmute(base + UNPIN);
+                unpin(h.0.as_mut_ptr());
+            }
+            return 0;
+        }
+    }
+    used[i] = true;
+    i as u64 + 1
+}
+
+unsafe fn unpin_now(pin: u64) {
+    if pin == 0 || pin > PINS as u64 {
+        return;
+    }
+    let i = pin as usize - 1;
+    // SAFETY: as pin_now.
+    let (holders, used) = unsafe { (&mut *std::ptr::addr_of_mut!(HOLDERS), &mut *std::ptr::addr_of_mut!(PIN_USED)) };
+    if !used[i] {
+        return;
+    }
+    // SAFETY: the title's helper (bytes checked at install), on a holder its pin filled.
+    unsafe {
+        let unpin: extern "system" fn(*mut u32) -> i64 = std::mem::transmute(BASE.load(Ordering::Relaxed) + UNPIN);
+        unpin(holders[i].0.as_mut_ptr());
+    }
+    used[i] = false;
+}
+
+// ---------------------------------------------------------------------------------------------
+// What plugins call
+
+/// The calls allowed: `(offset, argc, retc)` in program 0x48391B87.
+const ALLOWED: [(u32, u32, u32); 3] = [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1)];
+
+/// `script_call(program, offset, args, argc, ret, retc, pin)`: runs a script function of the title's
+/// (one of [`ALLOWED`]) on a script thread under heap 2 and waits for it (the calling plugin script
+/// yields a tick or more). With `pin` non-null, the returned object (a Task) is pinned and the pin's id
+/// put there (0 if it could not be): give it back with [`script_unpin`]. A status ([`OK`]...).
+pub unsafe extern "C" fn script_call(
+    program: u32,
+    offset: u32,
+    args: *const u64,
+    argc: u32,
+    ret: *mut u64,
+    retc: u32,
+    pin: *mut u64,
+) -> i32 {
+    if !pin.is_null() {
+        // SAFETY: the plugin's cell.
+        unsafe { pin.write(0) };
+    }
+    if !READY.load(Ordering::Acquire) {
+        return UNSUPPORTED;
+    }
+    if !super::in_script() || super::CURRENT.load(Ordering::Relaxed) == usize::MAX {
+        return NOT_READY;
+    }
+    if program != NATIVE_PROGRAM || !ALLOWED.contains(&(offset, argc, retc)) {
+        tracing::warn!(program = format_args!("{program:#x}"), offset = format_args!("{offset:#x}"), argc, retc, "shvi: script call refused: not one larp allows");
+        return UNSUPPORTED;
+    }
+    if (args.is_null() && argc > 0) || (ret.is_null() && retc > 0) {
+        return INVALID;
+    }
+    let mut q = Request {
+        program,
+        offset,
+        args: [0; 16],
+        argc,
+        retc,
+        pin: !pin.is_null(),
+        done: false,
+        status: NOT_READY,
+        ret: [0; 4],
+        pin_id: 0,
+    };
+    // SAFETY: the plugin's argc cells.
+    q.args[..argc as usize].copy_from_slice(unsafe { std::slice::from_raw_parts(args, argc as usize) });
+    let deadline = super::now_ms() + 3000;
+    loop {
+        {
+            let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(q);
+                break;
+            }
+        }
+        if super::now_ms() > deadline {
+            return NOT_READY;
+        }
+        // SAFETY: in a plugin script's fiber (checked above).
+        unsafe { super::script_wait(0) };
+    }
+    WORK.store(true, Ordering::Relaxed);
+    loop {
+        // SAFETY: as above. The request runs (whole) between two ticks of this fiber, never across one.
+        unsafe { super::script_wait(0) };
+        let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some_and(|r| r.done) {
+            let r = slot.take().unwrap_or(q);
+            // SAFETY: the plugin's retc cells and pin cell.
+            unsafe {
+                std::ptr::copy_nonoverlapping(r.ret.as_ptr(), ret, retc.min(4) as usize);
+                if !pin.is_null() {
+                    pin.write(r.pin_id);
+                }
+            }
+            return r.status;
+        }
+        if super::now_ms() > deadline {
+            *slot = None;
+            tracing::warn!(offset = format_args!("{offset:#x}"), "shvi: script call not taken by a script thread in 3 s");
+            return NOT_READY;
+        }
+    }
+}
+
+/// `script_unpin(pin)`: gives back a pin [`script_call`] made (done on a later script call's return).
+pub unsafe extern "C" fn script_unpin(pin: u64) -> i32 {
+    if !READY.load(Ordering::Acquire) {
+        return UNSUPPORTED;
+    }
+    if pin == 0 || pin > PINS as u64 {
+        return INVALID;
+    }
+    UNPINS.lock().unwrap_or_else(|e| e.into_inner()).push(pin);
+    WORK.store(true, Ordering::Relaxed);
+    OK
+}
+
+/// Hooks `script_call` if every function used has this build's bytes; otherwise leaves script calls off.
+///
+/// # Safety
+/// `base` is the mapped title image of `size` bytes, and no title thread runs yet.
+pub unsafe fn install(base: usize, size: usize) {
+    let checks: [(&str, usize, &[u8]); 5] = [
+        ("script_call", SCRIPT_CALL, &SCRIPT_CALL_HEAD),
+        ("heap enter", HEAP_ENTER, &HEAP_ENTER_HEAD),
+        ("heap leave", HEAP_LEAVE, &HEAP_LEAVE_HEAD),
+        ("pin", PIN, &PIN_HEAD),
+        ("unpin", UNPIN, &UNPIN_HEAD),
+    ];
+    for (name, rva, head) in checks {
+        if rva + head.len() > size {
+            tracing::warn!(name, "shvi: script calls off: not this title build (image too small)");
+            return;
+        }
+        // SAFETY: inside the mapped image (checked above).
+        if unsafe { std::slice::from_raw_parts((base + rva) as *const u8, head.len()) } != head {
+            tracing::warn!(name, "shvi: script calls off: not this title build (bytes differ)");
+            return;
+        }
+    }
+    BASE.store(base, Ordering::Relaxed);
+    let stub = match callhook::after_stub(after_script_call) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::warn!(error = %e, "shvi: script calls off: no return stub");
+            return;
+        }
+    };
+    STUB.store(stub, Ordering::Relaxed);
+    // SAFETY: the caller's promise; hook_entry checks the prologue first.
+    if let Err(e) = unsafe { callhook::hook_entry(base + SCRIPT_CALL, &SCRIPT_CALL_HEAD[..SCRIPT_CALL_PROLOGUE], at_script_call) } {
+        tracing::warn!(error = %e, "shvi: script calls off: script_call not hooked");
+        return;
+    }
+    READY.store(true, Ordering::Release);
+    tracing::info!("shvi: script calls on (the title's ped, object and vehicle wrappers, under script heap 2)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The operand encoding round-trips the ped wrapper's own operands (decoded with the same key).
+    #[test]
+    fn vehicle_wrapper_reencodes_two_operands() {
+        let decode = |b: &[u8; 35], at: usize| -> u32 {
+            // inverse of 0x65 mod 256 is 0x6D
+            (0..4).map(|i| u32::from((b[at + 2 + i] ^ OPERAND_KEY[i]).wrapping_mul(0x6D)) << (8 * i)).sum()
+        };
+        let v = vehicle_wrapper();
+        assert_eq!(decode(&v, 19), VEHICLE_TASK_TYPE);
+        assert_eq!(decode(&v, 25), VEHICLE_NATIVE);
+        // The ped wrapper names the ped native and its own task type 0x517 there.
+        assert_eq!(decode(&PED_WRAPPER, 25), 0x4BC_8CF0);
+        assert_eq!(decode(&PED_WRAPPER, 19), 0x517);
+        let changed: Vec<usize> = (0..35).filter(|&i| v[i] != PED_WRAPPER[i]).collect();
+        assert!(changed.iter().all(|&i| (21..25).contains(&i) || (27..31).contains(&i)), "{changed:?}");
+    }
+}
