@@ -220,6 +220,10 @@ fn idle(thread: usize) -> bool {
 /// Before each of the title's `script_call`s (the entry hook): on the owner thread, while work waits,
 /// an outermost call's return is taken.
 unsafe extern "C" fn at_script_call(regs: *mut Regs) {
+    if WATCH.load(Ordering::Relaxed) {
+        // SAFETY: the thunk's saved registers.
+        watch_program(unsafe { (*regs).rdx } as usize);
+    }
     if !WORK.load(Ordering::Relaxed) || SERVICING.get() || ARMED.get() {
         return;
     }
@@ -238,6 +242,80 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     ARMED.set(true);
     ARMED_N.fetch_add(1, Ordering::Relaxed);
     r.ret = STUB.load(Ordering::Relaxed) as u64;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Program watch (LARP_SHVI_PROGRAMS=1): which script programs the title runs, to find the one behind a
+// feature (photo mode). Each program's name hash (joaat of the script's name) is logged the first time
+// one of its functions is called from the engine, and again when it runs after 3 s or more without a
+// call. A program first seen 20 s or more after the hook was set (started later, as a feature's script
+// is) has its bytecode and type table saved once to `LARP_SHVI_DIR\dumps\<hash>.bin` / `.types`.
+
+static WATCH: AtomicBool = AtomicBool::new(false);
+static WATCH_T0: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+/// (name hash, last call in ms since the hook was set).
+static SEEN: Mutex<Vec<(u32, u64)>> = Mutex::new(Vec::new());
+static DUMPS: AtomicU32 = AtomicU32::new(0);
+
+fn watch_program(fnref: usize) {
+    if fnref < 0x10000 {
+        return;
+    }
+    let program = read::<usize>(fnref + 8);
+    if program < 0x10000 {
+        return;
+    }
+    let name = read::<u32>(program + PROGRAM_NAME);
+    let offset = read::<u32>(fnref);
+    let Some(t0) = *WATCH_T0.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let now = t0.elapsed().as_millis() as u64;
+    let (first, gap) = {
+        let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+        match seen.iter_mut().find(|e| e.0 == name) {
+            Some(e) => {
+                let gap = now - e.1;
+                e.1 = now;
+                (false, gap)
+            }
+            None => {
+                if seen.len() >= 4096 {
+                    return;
+                }
+                seen.push((name, now));
+                (true, 0)
+            }
+        }
+    };
+    if first {
+        tracing::info!(program = format_args!("{name:#010x}"), offset = format_args!("{offset:#x}"), at_s = now / 1000, "shvi: script program first run");
+        if now >= 20_000 && DUMPS.fetch_add(1, Ordering::Relaxed) < 64 {
+            dump_program(program, name);
+        }
+    } else if gap >= 3000 {
+        tracing::info!(program = format_args!("{name:#010x}"), offset = format_args!("{offset:#x}"), after_s = gap / 1000, at_s = now / 1000, "shvi: script program runs again");
+    }
+}
+
+fn dump_program(program: usize, name: u32) {
+    let code = read::<usize>(program + PROGRAM_CODE);
+    let size = read::<u32>(program + PROGRAM_CODE_SIZE) as usize;
+    let types = read::<usize>(program + PROGRAM_TYPES);
+    let count = read::<u32>(program + PROGRAM_TYPE_COUNT) as usize;
+    let Some(dir) = std::env::var_os("LARP_SHVI_DIR") else { return };
+    let dir = std::path::Path::new(&dir).join("dumps");
+    if code == 0 || size == 0 || size > 64 << 20 || std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    // SAFETY: the program's own code and type table, as the engine keeps them while it runs.
+    let bytes = unsafe { std::slice::from_raw_parts(code as *const u8, size) };
+    let file = dir.join(format!("{name:08x}.bin"));
+    let ok = std::fs::write(&file, bytes).is_ok();
+    if types != 0 && count > 0 && count < 1 << 20 {
+        // SAFETY: as above.
+        let t = unsafe { std::slice::from_raw_parts(types as *const u8, count * TYPE_STRIDE) };
+        let _ = std::fs::write(dir.join(format!("{name:08x}.types")), t);
+    }
+    tracing::info!(program = format_args!("{name:#010x}"), size = format_args!("{size:#x}"), types = count, saved = ok, file = %file.display(), "shvi: script program saved (started after load)");
 }
 
 /// Where an armed `script_call` returns: the request runs here.
@@ -845,6 +923,11 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     READY.store(true, Ordering::Release);
+    if std::env::var("LARP_SHVI_PROGRAMS").is_ok_and(|v| v == "1") {
+        *WATCH_T0.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        WATCH.store(true, Ordering::Relaxed);
+        tracing::info!("shvi: program watch on (LARP_SHVI_PROGRAMS=1): programs logged as they run, later ones saved to LARP_SHVI_DIR/dumps");
+    }
     tracing::info!("shvi: script calls on (the title's ped, object and vehicle wrappers, under script heap 2)");
 }
 
