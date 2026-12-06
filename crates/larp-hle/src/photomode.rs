@@ -18,7 +18,15 @@
 //! stays short of a hit. That sweep is made to hit nothing. It also goes
 //! no further than 10 m from the player; its metadata (`+0x6f00`) holds
 //! 10 at `0x21c`, `0x238` and `0x2cc`, and as it updates those become
-//! 1000 m (the fields that are 10 are logged once).
+//! 1000 m (the fields that are 10 are logged once). That alone did not
+//! lift it: the place it wants (`+0x3b50`) still stopped exactly 10 m from
+//! the point it turns around (`+0x35b0`) while the collision helper
+//! measured more asked for (`+0x6d04`). So before its update reads that
+//! place, a place the cap pulled in is moved back out to the distance asked.
+//!
+//! Undressed, photo mode gave only the fixed camera ("currently
+//! unavailable"): the director that builds the photo camera decides each
+//! frame whether the free one is allowed, and that answer is made yes.
 //!
 //! Photos are kept on this computer: the console's photo store is not
 //! there, so the title's save of a photo never finished ("couldn't save").
@@ -96,6 +104,19 @@ const FREE_PART_OFF: u64 = 0x198;
 const FREE_SWEEP_SITE: usize = 0x0322_3361;
 const FREE_SWEEP_CALL: [u8; 5] = [0xe8, 0x7a, 0xe0, 0x96, 0x01];
 const NOTHING_HIT: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90];
+/// The photo camera director's update (`0x3223910`, from `0xbe0780`) works
+/// out each frame whether the free camera is allowed (`r14b`, 4 or 0; 0 for
+/// one undressed) and keeps it in `[director + 0x435]`: bit 2 allowed, bit 1
+/// set when not (the fixed camera, metadata `+0x34`, is built instead of the
+/// free one, `+0x38`). Here: `test r14b, r14b` (then `sete cl`, "not
+/// allowed") made `test esp, esp; nop` (never zero), and `or dl, r14b` made
+/// `or dl, 4` (allowed). It runs only while photo mode is on.
+const FREE_ALLOWED_TEST: usize = 0x0322_3d87;
+const FREE_ALLOWED_TEST_BYTES: [u8; 3] = [0x45, 0x84, 0xf6];
+const FREE_ALWAYS_TEST: [u8; 3] = [0x85, 0xe4, 0x90];
+const FREE_ALLOWED_OR: usize = 0x0322_3dde;
+const FREE_ALLOWED_OR_BYTES: [u8; 3] = [0x44, 0x08, 0xf2];
+const FREE_ALWAYS_OR: [u8; 3] = [0x80, 0xca, 0x04];
 /// The metadata's 10 m fields, one of them how far it may go from the
 /// player; each is made `FREE_RANGE` where it is still 10.
 const FREE_RANGE_FIELDS: [u64; 3] = [0x21c, 0x238, 0x2cc];
@@ -108,6 +129,7 @@ static FREE_META_SEEN: AtomicUsize = AtomicUsize::new(0);
 static PHOTO_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
+static IMAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 static AFTER: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
@@ -159,15 +181,27 @@ pub unsafe fn install(base: usize, size: usize) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_free_camera(base: usize, size: usize) {
-    if FREE_SWEEP_SITE.max(FREE_UPDATE_CALL_SITE) + 5 > size || FREE_VTABLE >= size {
+    if FREE_SWEEP_SITE.max(FREE_UPDATE_CALL_SITE).max(FREE_ALLOWED_OR) + 5 > size || FREE_VTABLE >= size {
         tracing::warn!("photo mode: not this title build (image too small): free camera kept");
         return;
     }
+    IMAGE_SIZE.store(size, Ordering::Relaxed);
     BASE.store(base, Ordering::Release);
     // SAFETY: the caller's promise; refused unless the call is there.
     match unsafe { callhook::patch_bytes(base + FREE_SWEEP_SITE, &FREE_SWEEP_CALL, &NOTHING_HIT) } {
         Ok(()) => tracing::info!("photo mode: the free camera goes through walls"),
         Err(e) => tracing::warn!(error = %e, "photo mode: free camera collision kept"),
+    }
+    // SAFETY: the caller's promise; each refuses unless its bytes are there.
+    // "Allowed" first: alone it changes nothing (the fixed camera is checked
+    // first), while "never not allowed" alone would leave no camera at all.
+    let always = unsafe {
+        callhook::patch_bytes(base + FREE_ALLOWED_OR, &FREE_ALLOWED_OR_BYTES, &FREE_ALWAYS_OR)
+            .and_then(|()| callhook::patch_bytes(base + FREE_ALLOWED_TEST, &FREE_ALLOWED_TEST_BYTES, &FREE_ALWAYS_TEST))
+    };
+    match always {
+        Ok(()) => tracing::info!("photo mode: the free camera is always allowed (undressed too)"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: the free camera is still refused at times"),
     }
     // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
     match unsafe { callhook::redirect_call(base + FREE_UPDATE_CALL_SITE, base + FREE_UPDATE_CALL, free_camera_updating) } {
@@ -179,7 +213,51 @@ unsafe fn install_free_camera(base: usize, size: usize) {
     }
 }
 
-/// As the free camera updates: its metadata's 10 m fields become `FREE_RANGE`.
+/// Where the free camera wants to be (`+0x3b50`, xyz then the two sector
+/// words), the point it turns around (`+0x35b0`), the direction from there
+/// to it reversed (`+0x2f40`) and the distance it asked for (`+0x6d04`, the
+/// collision helper's, measured before the cap).
+const FREE_WANTED: u64 = 0x3b50;
+const FREE_PIVOT: u64 = 0x35b0;
+const FREE_DIR: u64 = 0x2f40;
+const FREE_ASKED: u64 = 0x6d04;
+/// The cap seen in game: the wanted place is never further than this from the pivot.
+const FREE_CAP: f32 = 10.0;
+
+/// The wanted place `pivot - dir * asked` when the cap shortened it, else `None`.
+pub(crate) fn uncapped(wanted: [f32; 3], pivot: [f32; 3], dir: [f32; 3], asked: f32) -> Option<[f32; 3]> {
+    let dist = |a: [f32; 3], b: [f32; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let len = dist(dir, [0.0; 3]);
+    let now = dist(wanted, pivot);
+    let capped = (now - FREE_CAP).abs() < 0.02;
+    if !capped || !asked.is_finite() || asked <= now + 0.01 || asked > FREE_RANGE || !(0.9..1.1).contains(&len) {
+        return None;
+    }
+    Some([pivot[0] - dir[0] * asked, pivot[1] - dir[1] * asked, pivot[2] - dir[2] * asked])
+}
+
+/// The free camera's wanted place, moved out to where it asked to be when
+/// the 10 m cap pulled it in (same sector only).
+///
+/// # Safety
+/// `camera` is the free camera, before its update reads `+0x3b50`.
+unsafe fn past_the_cap(camera: u64) {
+    // SAFETY: the caller's promise; fields of the camera.
+    unsafe {
+        let v3 = |off: u64| ((camera + off) as *const [f32; 3]).read();
+        let sector = |off: u64| ((camera + off + 12) as *const u32).read();
+        if sector(FREE_WANTED) != sector(FREE_PIVOT) {
+            return;
+        }
+        let asked = ((camera + FREE_ASKED) as *const f32).read();
+        if let Some(to) = uncapped(v3(FREE_WANTED), v3(FREE_PIVOT), v3(FREE_DIR), asked) {
+            ((camera + FREE_WANTED) as *mut [f32; 3]).write(to);
+        }
+    }
+}
+
+/// As the free camera updates: its metadata's 10 m fields become
+/// `FREE_RANGE`, and the place it wants goes past the 10 m cap.
 unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let regs = unsafe { &*regs };
@@ -194,6 +272,9 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
         unsafe {
             if (camera as *const u64).read() != (base + FREE_VTABLE) as u64 {
                 return;
+            }
+            if crate::photowatch::wanted() {
+                crate::photowatch::arm(base, IMAGE_SIZE.load(Ordering::Relaxed), camera);
             }
             let meta = ((camera + FREE_META) as *const u64).read();
             if !ptr_ok(meta) {
@@ -217,6 +298,7 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
                     f(off).write(FREE_RANGE);
                 }
             }
+            past_the_cap(camera);
         }
     });
 }
@@ -419,6 +501,23 @@ mod tests {
             let (lo, hi) = pitch_limits(z, p);
             assert!(lo <= 0.0 && hi >= 0.0, "{z} {p}: {lo} {hi}");
         }
+    }
+
+    #[test]
+    fn the_cap_lets_go_as_far_as_asked() {
+        use super::uncapped;
+        // Seen in game: the wanted place 10.00 m out, 10.37 m asked.
+        let pivot = [-16.64, -17.33, 6.73];
+        let dir = [-0.670, -0.605, -0.430];
+        let at = |d: f32| [pivot[0] - dir[0] * d, pivot[1] - dir[1] * d, pivot[2] - dir[2] * d];
+        let len = (dir[0] * dir[0] + dir[1] * dir[1] + dir[2] * dir[2]) as f32;
+        let wanted = at(10.0 / len.sqrt());
+        let to = uncapped(wanted, pivot, dir, 10.37).expect("capped");
+        assert!((to[0] - at(10.37)[0]).abs() < 1e-4 && (to[2] - at(10.37)[2]).abs() < 1e-4);
+        // Inside the cap, or asked for no more: left alone.
+        assert_eq!(uncapped(at(5.0), pivot, dir, 7.0), None);
+        assert_eq!(uncapped(wanted, pivot, dir, 9.9), None);
+        assert_eq!(uncapped(wanted, pivot, dir, f32::NAN), None);
     }
 
     #[test]

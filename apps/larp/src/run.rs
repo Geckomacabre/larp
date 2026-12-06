@@ -236,6 +236,9 @@ pub fn run(
     // limits widened (`LARP_PHOTO_UNLOCKED=1`, off by default).
     // SAFETY: as above.
     unsafe { larp_hle::photomode::install(image.base(), image.info().size_of_image as usize) };
+    // The scripts' native calls recorded (`LARP_NATIVE_TRACE=<file>`, a diagnostic).
+    // SAFETY: as above.
+    unsafe { larp_hle::nativetrace::install(image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
