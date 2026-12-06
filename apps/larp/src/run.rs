@@ -169,6 +169,7 @@ pub fn run(
     }
     // Which processors title threads run on, before anything starts one.
     larp_hle::modules::placement::start();
+    crate::keepram::apply();
     // The settings file before the hooks that read it.
     larp_hle::settings::load(larp_hle::runtime::title().settings_file());
     if let Some(res) = larp_hle::settings::requested_resolution() {

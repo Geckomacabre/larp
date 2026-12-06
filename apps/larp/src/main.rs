@@ -11,6 +11,7 @@ mod heap_events;
 mod hooks;
 mod host_name;
 mod inspect;
+mod keepram;
 mod mips;
 mod mods;
 #[cfg(windows)]
