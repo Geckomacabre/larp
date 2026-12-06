@@ -33,8 +33,14 @@
 //! held while the menu is open, the host pads' buttons) and, from version 2,
 //! the title's own script wrappers that create peds, objects and vehicles
 //! ([`script`]: what the async natives need and a plugin cannot give them).
+//!
+//! Plugins built with ScriptHook VI's SDK (modpapi/scripthook-vi: they export
+//! `shvi_plugin_load` and take its function table) run here too, beside these:
+//! [`sdk`] gives them that table and calls their natives by name, through
+//! `native-names.txt`.
 
 mod script;
+mod sdk;
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -111,20 +117,27 @@ fn load_natives(base: usize, size: usize) -> std::collections::HashMap<u64, usiz
         ) else {
             continue;
         };
-        if rva + 1024 > size {
-            refused += 1;
-            continue;
-        }
-        // SAFETY: inside the mapped image (checked against its size above).
-        let code = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 1024) };
-        if code.windows(8).any(|w| w == hash.to_le_bytes()) {
-            map.insert(hash, base + rva);
-        } else {
-            refused += 1;
+        match handler_of(base, size, hash, rva) {
+            Some(handler) => {
+                map.insert(hash, handler);
+            }
+            None => refused += 1,
         }
     }
     tracing::info!(natives = map.len(), refused, "shvi: native list loaded");
+    // The names SDK plugins call natives by, and the natives the scripts never call.
+    sdk::load_names(&folder().join("native-names.txt"), &mut map, |hash, rva| handler_of(base, size, hash, rva));
     map
+}
+
+/// The handler at `rva` if it is native `hash`'s: it names its own hash in its first KiB.
+fn handler_of(base: usize, size: usize, hash: u64, rva: usize) -> Option<usize> {
+    if rva == 0 || rva + 1024 > size {
+        return None;
+    }
+    // SAFETY: inside the mapped image (checked against its size above).
+    let code = unsafe { std::slice::from_raw_parts((base + rva) as *const u8, 1024) };
+    code.windows(8).any(|w| w == hash.to_le_bytes()).then_some(base + rva)
 }
 
 /// The title's call context, as its handlers read it.
@@ -202,9 +215,18 @@ unsafe extern "C" fn native_call() -> *mut u64 {
 type ScriptMain = unsafe extern "C" fn();
 type KeyboardHandler = unsafe extern "C" fn(u32, u16, u8, i32, i32, i32, i32);
 
+/// How a script is started.
+#[derive(Clone, Copy)]
+enum Entry {
+    /// Script Hook V's way: `main()`.
+    Main(ScriptMain),
+    /// ScriptHook VI's SDK's: `f(user)`.
+    WithUser(sdk::ScriptFn, usize),
+}
+
 struct Script {
     module: usize,
-    main: ScriptMain,
+    entry: Entry,
     fiber: usize,
     wake: u64,
 }
@@ -220,7 +242,7 @@ fn now_ms() -> u64 {
 
 unsafe extern "C" fn script_register(module: usize, main: ScriptMain) {
     tracing::info!(module = format_args!("{module:#x}"), "shvi: script registered");
-    SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).push(Script { module, main, fiber: 0, wake: 0 });
+    SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).push(Script { module, entry: Entry::Main(main), fiber: 0, wake: 0 });
 }
 
 unsafe extern "C" fn script_unregister(module: usize) {
@@ -246,10 +268,13 @@ unsafe extern "C" fn script_wait(ms: u32) {
 
 unsafe extern "system" fn fiber_main(param: *mut c_void) {
     let i = param as usize;
-    let main = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).get(i).map(|s| s.main);
-    if let Some(main) = main {
+    let entry = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).get(i).map(|s| s.entry);
+    match entry {
         // SAFETY: the plugin's entry point, given to scriptRegister.
-        unsafe { main() };
+        Some(Entry::Main(main)) => unsafe { main() },
+        // SAFETY: the plugin's script and its own user pointer, given to script_register.
+        Some(Entry::WithUser(f, user)) => unsafe { f(user as *mut c_void) },
+        None => {}
     }
     // A script that returns is done: park it.
     loop {
@@ -273,7 +298,8 @@ fn poll_keyboard() {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
     let handlers = KEYBOARD.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    if handlers.is_empty() {
+    let sdk_keys = sdk::wants_keys();
+    if handlers.is_empty() && !sdk_keys {
         return;
     }
     let mut pid = 0;
@@ -295,6 +321,9 @@ fn poll_keyboard() {
                 // SAFETY: the plugin's handler; SHV's arguments (key, repeats, scan, extended, alt, wasDown, isUp).
                 unsafe { h(vk, 1, 0, 0, i32::from(alt), i32::from(was), i32::from(!now)) };
             }
+            if sdk_keys {
+                sdk::key(vk, now);
+            }
         }
     }
 }
@@ -310,6 +339,8 @@ unsafe fn tick() {
         }
         MAIN_FIBER.store(main, Ordering::Relaxed);
         poll_keyboard();
+        // SDK plugins' tick callbacks: natives allowed (the tick's own fiber is set), no wait.
+        sdk::run_ticks();
         let now = now_ms();
         let count = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).len();
         for i in 0..count {
@@ -633,21 +664,20 @@ fn load_plugins() -> usize {
     let dir = folder();
     let core = dir.join("ScriptHookVI.dll");
     // SAFETY: a NUL-terminated path.
+    // SDK plugins need none of it; Script Hook V-style ones do not load without it.
     let module = unsafe { LoadLibraryW(wide_nul(&core).as_ptr()) };
-    if module.is_null() {
-        tracing::warn!(path = %core.display(), error = %std::io::Error::last_os_error(), "shvi: ScriptHookVI.dll not loaded: no plugins");
-        return 0;
-    }
     // SAFETY: a loaded module and a NUL-terminated name.
-    let Some(set_host) = (unsafe { GetProcAddress(module, c"shvi_set_host".as_ptr().cast()) }) else {
-        tracing::warn!("shvi: ScriptHookVI.dll has no shvi_set_host: no plugins");
-        return 0;
-    };
-    // SAFETY: shvi_set_host(const Api*) -> 1 when the version is taken.
-    let f: unsafe extern "C" fn(*const Api) -> i32 = unsafe { std::mem::transmute(set_host) };
-    if unsafe { f(&API) } != 1 {
-        tracing::warn!("shvi: ScriptHookVI.dll refused API version {API_VERSION}");
-        return 0;
+    let set_host = (!module.is_null()).then(|| unsafe { GetProcAddress(module, c"shvi_set_host".as_ptr().cast()) });
+    match set_host {
+        None => tracing::warn!(path = %core.display(), error = %std::io::Error::last_os_error(), "shvi: ScriptHookVI.dll not loaded: only SDK plugins run"),
+        Some(None) => tracing::warn!("shvi: ScriptHookVI.dll has no shvi_set_host"),
+        Some(Some(set_host)) => {
+            // SAFETY: shvi_set_host(const Api*) -> 1 when the version is taken.
+            let f: unsafe extern "C" fn(*const Api) -> i32 = unsafe { std::mem::transmute(set_host) };
+            if unsafe { f(&API) } != 1 {
+                tracing::warn!("shvi: ScriptHookVI.dll refused API version {API_VERSION}");
+            }
+        }
     }
     let scripts = dir.join("scripts");
     let mut list: Vec<PathBuf> = std::fs::read_dir(&scripts)
@@ -666,6 +696,10 @@ fn load_plugins() -> usize {
             tracing::warn!(path = %p.display(), error = %std::io::Error::last_os_error(), "shvi: plugin not loaded");
         } else {
             tracing::info!(path = %p.display(), "shvi: plugin loaded");
+            // ScriptHook VI's SDK: its table, for a plugin that exports shvi_plugin_load.
+            if !sdk::load(m, &p) {
+                continue;
+            }
             loaded += 1;
             // Larp's additions, for a plugin that asks for them.
             // SAFETY: a loaded module and a NUL-terminated name.
