@@ -37,6 +37,7 @@ pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
 pub mod settings;
+pub mod shvi;
 pub mod vehicle;
 
 pub use host::HostPolicy;
