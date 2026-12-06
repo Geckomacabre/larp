@@ -84,6 +84,13 @@ pub const PED: u32 = 0x1_8247;
 pub const OBJECT: u32 = 0x1_BE38;
 /// Not an offset: the vehicle wrapper built here (13 cells: the 96-byte request and a cancellation token).
 pub const VEHICLE: u32 = 0xFFFF_FF01;
+/// Not an offset: `_FINALIZE_APPEARANCE_REQUEST` (handler 0x3E840E0) through the ped wrapper re-aimed (13
+/// cells, the native reads the first 3: request, token, the closed task type, which the plugin passes as
+/// [`LOOK_TASK_TYPE`]). Placed right after the vehicle wrapper. For VI Menu's Strip / Undress.
+pub const LOOK_FINALIZE: u32 = 0xFFFF_FF05;
+/// Not an offset: `_APPLY_APPEARANCE_REQUEST_TO_PED_ASYNC` (0xCB938A84ADA7AA53, handler 0x3E829C0), the same
+/// way (13 cells, the native reads 5: ped (2), request, token, task type). After [`LOOK_FINALIZE`].
+pub const LOOK_APPLY: u32 = 0xFFFF_FF06;
 /// Not an offset: chiev-vi's player switch (their core's sentinel 0xFFFFFF04): 2 cells, a person's 16-byte
 /// reference; 1 return (1 switched, 2 already the player, 0 refused). See [`become_person`].
 pub const BECOME: u32 = 0xFFFF_FF04;
@@ -114,6 +121,13 @@ const OPERAND_MUL: u8 = 0x65;
 /// `Task<Vehicle>` in program 0x48391B87, and `VI_CREATE_VEHICLE_ASYNC`'s handler offset.
 const VEHICLE_TASK_TYPE: u32 = 0xAFA;
 const VEHICLE_NATIVE: u32 = 0x4A8_0260;
+/// `Task<Look>` in program 0x48391B87: the type its own look natives (0x0D705C30D6E46F42 outfit and five more
+/// at 0x3E8F500..0x3E8F720) are called with; the appearance natives are not called in this program, so theirs.
+pub const LOOK_TASK_TYPE: u32 = 0xF80;
+const LOOK_FINALIZE_NATIVE: u32 = 0x3E8_40E0;
+const LOOK_APPLY_NATIVE: u32 = 0x3E8_29C0;
+/// The built wrappers, one after another: vehicle, look finalize, look apply.
+const BUILT: usize = 3 * 35;
 const TYPE_STRIDE: usize = 136;
 
 // Script thread: state byte (1 running, 2 returned), root program, current frame, call depth, stack top.
@@ -312,7 +326,7 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         tracing::warn!(code = format_args!("{code:#x}"), size = format_args!("{size:#x}"), "shvi: script call refused: program 0x48391B87 is not as this build has it");
         return Some((UNSUPPORTED, [0; 4], 0));
     }
-    if q.offset == PED || q.offset == VEHICLE {
+    if q.offset == PED || q.offset == VEHICLE || q.offset == LOOK_FINALIZE || q.offset == LOOK_APPLY {
         // SAFETY: inside the program's code (PED + 35 < its size).
         let donor = unsafe { std::slice::from_raw_parts((code + PED as usize) as *const u8, PED_WRAPPER.len()) };
         if donor != PED_WRAPPER {
@@ -320,9 +334,13 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
             return Some((UNSUPPORTED, [0; 4], 0));
         }
     }
-    let offset = if q.offset == VEHICLE {
+    let offset = if q.offset == VEHICLE || q.offset == LOOK_FINALIZE || q.offset == LOOK_APPLY {
+        if q.offset != VEHICLE && !task_type_ok(program, LOOK_TASK_TYPE) {
+            tracing::warn!("shvi: look wrapper not run: the program's task type 0xF80 is not as expected");
+            return Some((UNSUPPORTED, [0; 4], 0));
+        }
         match vehicle_offset(program, code) {
-            Some(o) => o,
+            Some(o) => o + if q.offset == LOOK_FINALIZE { 35 } else if q.offset == LOOK_APPLY { 70 } else { 0 },
             None => return Some((UNSUPPORTED, [0; 4], 0)),
         }
     } else {
@@ -448,27 +466,43 @@ fn encode(bytes: &mut [u8; 35], at: usize, value: u32) {
     }
 }
 
+/// The ped wrapper with its task type and native changed.
+fn reaimed(task_type: u32, native: u32) -> [u8; 35] {
+    let mut b = PED_WRAPPER;
+    encode(&mut b, 19, task_type);
+    encode(&mut b, 25, native);
+    b
+}
+
 /// The ped wrapper with its task type and native changed to the vehicle's.
 fn vehicle_wrapper() -> [u8; 35] {
-    let mut b = PED_WRAPPER;
-    encode(&mut b, 19, VEHICLE_TASK_TYPE);
-    encode(&mut b, 25, VEHICLE_NATIVE);
+    reaimed(VEHICLE_TASK_TYPE, VEHICLE_NATIVE)
+}
+
+/// The built wrappers placed together: vehicle at +0, look finalize at +35, look apply at +70.
+fn built_wrappers() -> [u8; BUILT] {
+    let mut b = [0u8; BUILT];
+    b[..35].copy_from_slice(&vehicle_wrapper());
+    b[35..70].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_FINALIZE_NATIVE));
+    b[70..].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_APPLY_NATIVE));
     b
+}
+
+/// Type `t` of the program is a closed `Task<T>`.
+fn task_type_ok(program: usize, t: u32) -> bool {
+    let count = read::<u32>(program + PROGRAM_TYPE_COUNT);
+    let types = read::<usize>(program + PROGRAM_TYPES);
+    if types == 0 || count <= t {
+        return false;
+    }
+    let record = types + t as usize * TYPE_STRIDE;
+    let base = read::<usize>(record + 0x20);
+    base != 0 && read::<u32>(record + 0x1C) == t && read::<u32>(record + 0x34) == 0x8000_002F && read::<u32>(base + 0x1C) == 0x8000_002E
 }
 
 /// Type 0xAFA of the program is the closed `Task<T>` the vehicle wrapper names.
 fn vehicle_task_type_ok(program: usize) -> bool {
-    let count = read::<u32>(program + PROGRAM_TYPE_COUNT);
-    let types = read::<usize>(program + PROGRAM_TYPES);
-    if types == 0 || count <= VEHICLE_TASK_TYPE {
-        return false;
-    }
-    let record = types + VEHICLE_TASK_TYPE as usize * TYPE_STRIDE;
-    let base = read::<usize>(record + 0x20);
-    base != 0
-        && read::<u32>(record + 0x1C) == VEHICLE_TASK_TYPE
-        && read::<u32>(record + 0x34) == 0x8000_002F
-        && read::<u32>(base + 0x1C) == 0x8000_002E
+    task_type_ok(program, VEHICLE_TASK_TYPE)
 }
 
 /// The vehicle wrapper's offset from the program's code: in a page of ours within 2 GiB after it
@@ -487,13 +521,13 @@ fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
         if !vehicle_task_type_ok(program) {
             return None;
         }
-        return vehicle_tail(program, code, &vehicle_wrapper());
+        return vehicle_tail(program, code, &built_wrappers());
     }
     if !vehicle_task_type_ok(program) {
         tracing::warn!("shvi: vehicle wrapper not made: the program's task type 0xAFA is not as expected");
         return None;
     }
-    let bytes = vehicle_wrapper();
+    let bytes = built_wrappers();
     // Windows on x64: 64 KiB allocation granularity, 4 KiB pages.
     let (gran, page) = (0x1_0000usize, 0x1000usize);
     let reach = 0x8000_0000usize;
@@ -552,7 +586,7 @@ fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
 /// bytes of the committed read-write region holding the program's end (its code or its import table,
 /// whichever ends later), used only while they and the 4 KiB before them are zero or already hold the
 /// wrapper. Checked again on every call, never cached; nothing that is not zero is written over.
-fn vehicle_tail(program: usize, code: usize, bytes: &[u8; 35]) -> Option<u32> {
+fn vehicle_tail(program: usize, code: usize, bytes: &[u8; BUILT]) -> Option<u32> {
     static TOLD: AtomicU32 = AtomicU32::new(0);
     let imports = read::<usize>(program + PROGRAM_IMPORTS);
     let count = read::<u32>(program + PROGRAM_IMPORT_COUNT);
@@ -667,7 +701,8 @@ unsafe fn unpin_now(pin: u64) {
 // What plugins call
 
 /// The calls allowed: `(offset, argc, retc)` in program 0x48391B87.
-const ALLOWED: [(u32, u32, u32); 4] = [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1)];
+const ALLOWED: [(u32, u32, u32); 6] =
+    [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1), (LOOK_FINALIZE, 13, 1), (LOOK_APPLY, 13, 1)];
 
 /// `script_call(program, offset, args, argc, ret, retc, pin)`: runs a script function of the title's
 /// (one of [`ALLOWED`]) on a script thread under heap 2 and waits for it (the calling plugin script
@@ -832,5 +867,18 @@ mod tests {
         assert_eq!(decode(&PED_WRAPPER, 19), 0x517);
         let changed: Vec<usize> = (0..35).filter(|&i| v[i] != PED_WRAPPER[i]).collect();
         assert!(changed.iter().all(|&i| (21..25).contains(&i) || (27..31).contains(&i)), "{changed:?}");
+    }
+
+    /// The look wrappers follow the vehicle's, each naming Task<Look> and its appearance native.
+    #[test]
+    fn look_wrappers_follow_the_vehicle_wrapper() {
+        let decode = |b: &[u8], at: usize| -> u32 {
+            (0..4).map(|i| u32::from((b[at + 2 + i] ^ OPERAND_KEY[i]).wrapping_mul(0x6D)) << (8 * i)).sum()
+        };
+        let b = built_wrappers();
+        assert_eq!(b[..35], vehicle_wrapper());
+        assert_eq!((decode(&b[35..], 19), decode(&b[35..], 25)), (0xF80, 0x3E8_40E0));
+        assert_eq!((decode(&b[70..], 19), decode(&b[70..], 25)), (0xF80, 0x3E8_29C0));
+        assert!(ALLOWED.contains(&(LOOK_FINALIZE, 13, 1)) && ALLOWED.contains(&(LOOK_APPLY, 13, 1)));
     }
 }
