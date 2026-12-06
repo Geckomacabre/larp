@@ -12,6 +12,14 @@
 //! `[0xa02d000]` is 2), the heading limits become a full turn and the pitch
 //! limits as much as keeps the view between ±83° from level.
 //!
+//! The free photo camera (class `0x12fb39d9`, vtable `0x63d96d0`) stops
+//! at walls: its update (`0x3222d50`) sweeps from its last good place to
+//! the one it wants (`0x4b913e0`, radius `[meta + 0x420]`, 0.15 m) and
+//! stays short of a hit. That sweep is made to hit nothing. It also goes
+//! no further than 10 m from the player; its metadata (`+0x6f00`) holds
+//! 10 at `0x21c`, `0x238` and `0x2cc`, and as it updates those become
+//! 1000 m (the fields that are 10 are logged once).
+//!
 //! Photos are kept on this computer: the console's photo store is not
 //! there, so the title's save of a photo never finished ("couldn't save").
 //! When a script starts a photo (`BEGIN_TAKE_HIGH_QUALITY_PHOTO`, its
@@ -74,6 +82,28 @@ const SAVE_STATUS_CALL_SITE: usize = 0x03c0_c7de;
 const SAVE_STATUS_CALL: [u8; 5] = [0xe8, 0xfd, 0x14, 0x02, 0x00];
 const SAVE_DONE: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90];
 
+/// The free photo camera: class `0x12fb39d9`, vtable `0x63d96d0`, its
+/// metadata at `+0x6f00` (shared with the follow camera it derives from).
+const FREE_VTABLE: usize = 0x063d_96d0;
+const FREE_META: u64 = 0x6f00;
+/// Its update (`0x3222d50`) starts with `lea rdi, [rcx + 0x198]; ...; call
+/// 0x51245b0` (`rcx = camera + 0x198`).
+const FREE_UPDATE_CALL_SITE: usize = 0x0322_2db2;
+const FREE_UPDATE_CALL: usize = 0x0512_45b0;
+const FREE_PART_OFF: u64 = 0x198;
+/// Its sweep from its last good place to the one it wants (`call
+/// 0x4b913e0`, `al` = hit something), made `xor eax, eax` (nothing hit).
+const FREE_SWEEP_SITE: usize = 0x0322_3361;
+const FREE_SWEEP_CALL: [u8; 5] = [0xe8, 0x7a, 0xe0, 0x96, 0x01];
+const NOTHING_HIT: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90];
+/// The metadata's 10 m fields, one of them how far it may go from the
+/// player; each is made `FREE_RANGE` where it is still 10.
+const FREE_RANGE_FIELDS: [u64; 3] = [0x21c, 0x238, 0x2cc];
+const FREE_RANGE_WAS: f32 = 10.0;
+const FREE_RANGE: f32 = 1000.0;
+/// The metadata already seen (logged once).
+static FREE_META_SEEN: AtomicUsize = AtomicUsize::new(0);
+
 /// Where photos go.
 static PHOTO_FOLDER: OnceLock<PathBuf> = OnceLock::new();
 
@@ -119,8 +149,76 @@ pub unsafe fn install(base: usize, size: usize) {
     // SAFETY: the caller's promise.
     unsafe {
         install_look(base, size);
+        install_free_camera(base, size);
         install_photos(base, size);
     }
+}
+
+/// The free camera goes through walls and further from the player.
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_free_camera(base: usize, size: usize) {
+    if FREE_SWEEP_SITE.max(FREE_UPDATE_CALL_SITE) + 5 > size || FREE_VTABLE >= size {
+        tracing::warn!("photo mode: not this title build (image too small): free camera kept");
+        return;
+    }
+    BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; refused unless the call is there.
+    match unsafe { callhook::patch_bytes(base + FREE_SWEEP_SITE, &FREE_SWEEP_CALL, &NOTHING_HIT) } {
+        Ok(()) => tracing::info!("photo mode: the free camera goes through walls"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: free camera collision kept"),
+    }
+    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
+    match unsafe { callhook::redirect_call(base + FREE_UPDATE_CALL_SITE, base + FREE_UPDATE_CALL, free_camera_updating) } {
+        Ok(()) => {
+            println!("mods           photo mode free camera: no walls, range {FREE_RANGE} m (LARP_PHOTO_UNLOCKED)");
+            tracing::info!(range = FREE_RANGE, "photo mode: the free camera's 10 m fields are widened");
+        }
+        Err(e) => tracing::warn!(error = %e, "photo mode: free camera update not hooked, its range kept"),
+    }
+}
+
+/// As the free camera updates: its metadata's 10 m fields become `FREE_RANGE`.
+unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers.
+    let regs = unsafe { &*regs };
+    let base = BASE.load(Ordering::Acquire);
+    let camera = regs.rcx.wrapping_sub(FREE_PART_OFF);
+    if base == 0 || !ptr_ok(camera) {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the camera being updated (`rcx` of the call is a part of
+        // it), checked to be the free camera by its vtable, and its metadata.
+        unsafe {
+            if (camera as *const u64).read() != (base + FREE_VTABLE) as u64 {
+                return;
+            }
+            let meta = ((camera + FREE_META) as *const u64).read();
+            if !ptr_ok(meta) {
+                return;
+            }
+            let f = |off: u64| (meta + off) as *mut f32;
+            if FREE_META_SEEN.swap(meta as usize, Ordering::Relaxed) != meta as usize {
+                let tens: Vec<String> = (0..0x430u64)
+                    .step_by(4)
+                    .filter(|&off| f(off).read() == FREE_RANGE_WAS)
+                    .map(|off| format!("{off:#x}"))
+                    .collect();
+                tracing::info!(
+                    meta = format_args!("{meta:#x}"),
+                    tens = %tens.join(" "),
+                    "photo mode: the free camera's metadata (fields that are 10)"
+                );
+            }
+            for off in FREE_RANGE_FIELDS {
+                if f(off).read() == FREE_RANGE_WAS {
+                    f(off).write(FREE_RANGE);
+                }
+            }
+        }
+    });
 }
 
 /// Where photos go, the console screenshot's too
