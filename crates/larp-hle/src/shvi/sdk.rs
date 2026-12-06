@@ -27,9 +27,15 @@
 //!   (`larp_gpu::overlay::show_marks`): shown again when they change, at most 30 times a second,
 //!   gone in a frame without any, and half a second after the ticks stop (a pause, a load). `UI_DISABLE_MENU_CONTROLS()` holds the title's input that
 //!   frame, as VI Menu's open menu does.
+//! - Script function calls (`script_function_call`) go to larp's own ([`super::script::script_call`]):
+//!   only the calls it allows (the title's ped, object and vehicle wrappers in program 0x48391B87),
+//!   from a plugin script, which waits a tick or more. The task a call returns is pinned at once there,
+//!   as larp must (the title reclaims an unpinned task within frames); `script_object_pin` on that task
+//!   hands the plugin that pin, `script_object_unpin` gives it back, and a pin not taken in
+//!   [`PIN_CLAIM_MS`] is let go. Other objects are not pinned (`SHVI_E_UNSUPPORTED`).
 //! - Not here (each answers `SHVI_E_UNSUPPORTED` or null, as the ABI lets a host): the online
 //!   guard (larp runs offline; `is_blocked` is 0), `global_ptr`, entity lists and pointers,
-//!   statics, present callbacks, script function calls, object pins and the HUD text calls.
+//!   statics, present callbacks and the HUD text calls.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void};
@@ -46,6 +52,7 @@ pub(super) const ABI_MINOR: u16 = 8;
 
 const OK: i32 = 0;
 const E_INVALID_ARG: i32 = -1;
+const E_NOT_READY: i32 = -2;
 const E_UNSUPPORTED: i32 = -4;
 
 /// The tag in the top 16 bits of a name's hash ("VI").
@@ -368,9 +375,10 @@ fn mark(m: Mark) {
     }
 }
 
-/// The end of a tick: this frame's marks to the overlay if they changed, and the input let go
-/// in the first frame the plugins stop holding it.
+/// The end of a tick: this frame's marks to the overlay if they changed, the input let go in the
+/// first frame the plugins stop holding it, and pins no plugin took given back.
 pub(super) fn end_frame() {
+    release_stale_pins();
     let marks = std::mem::take(&mut *MARKS.lock().unwrap_or_else(|e| e.into_inner()));
     let mut shown = SHOWN.lock().unwrap_or_else(|e| e.into_inner());
     if !marks.is_empty() {
@@ -556,16 +564,136 @@ unsafe extern "C" fn present_unregister(_: *const c_void, _: *mut c_void) -> i32
     E_UNSUPPORTED
 }
 
-unsafe extern "C" fn script_function_call(_: u32, _: u32, _: *const u64, _: u32, _: *mut u64, _: u32) -> i32 {
+// ---------------------------------------------------------------------------------------------
+// Script function calls and pins
+
+/// How long a task larp pinned at its call's return waits for the plugin to take the pin.
+const PIN_CLAIM_MS: u64 = 2000;
+
+/// A pin larp made on a task a plugin's script call returned.
+#[derive(Clone, Copy)]
+struct Held {
+    task: u64,
+    pin: u64,
+    at: u64,
+    taken: bool,
+}
+
+/// The pins larp made for plugins' script calls: waiting to be taken, or taken.
+struct Pins(Vec<Held>);
+
+impl Pins {
+    fn add(&mut self, task: u64, pin: u64, now: u64) {
+        self.0.push(Held { task, pin, at: now, taken: false });
+    }
+
+    /// The pin of `task` (the latest made) if it waits to be taken; taken then.
+    fn take(&mut self, task: u64) -> Option<u64> {
+        let h = self.0.iter_mut().rev().find(|h| h.task == task && !h.taken)?;
+        h.taken = true;
+        Some(h.pin)
+    }
+
+    /// Whether `pin` is one a plugin took (then forgotten: the caller gives it back to larp).
+    fn give_back(&mut self, pin: u64) -> bool {
+        let Some(i) = self.0.iter().position(|h| h.pin == pin && h.taken) else { return false };
+        self.0.swap_remove(i);
+        true
+    }
+
+    /// The pins not taken in [`PIN_CLAIM_MS`] (then forgotten: the caller gives them back to larp).
+    fn stale(&mut self, now: u64) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.0.retain(|h| {
+            let keep = h.taken || now.saturating_sub(h.at) < PIN_CLAIM_MS;
+            if !keep {
+                out.push(h.pin);
+            }
+            keep
+        });
+        out
+    }
+}
+
+static PINS: Mutex<Pins> = Mutex::new(Pins(Vec::new()));
+static PIN_REFUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Gives larp back the pins no plugin took in time.
+fn release_stale_pins() {
+    let stale = PINS.lock().unwrap_or_else(|e| e.into_inner()).stale(super::now_ms());
+    for pin in stale {
+        // SAFETY: a pin larp's script_call made.
+        unsafe { super::script::script_unpin(pin) };
+    }
+}
+
+/// larp's script call status as the SDK's.
+fn sdk_status(larp: i32) -> i32 {
+    match larp {
+        super::script::OK => OK,
+        super::script::NOT_READY => E_NOT_READY,
+        super::script::UNSUPPORTED => E_UNSUPPORTED,
+        // INVALID, and FAILED (the function did not return): their host answers a faulted call so too.
+        _ => E_INVALID_ARG,
+    }
+}
+
+unsafe extern "C" fn script_function_call(
+    program: u32,
+    offset: u32,
+    args: *const u64,
+    argc: u32,
+    ret: *mut u64,
+    retc: u32,
+) -> i32 {
+    release_stale_pins();
+    // What the wrappers return is a task, pinned at the call's return ([`super::script::BECOME`]
+    // returns a status, not an object).
+    let pinned = retc >= 1 && !ret.is_null() && offset != super::script::BECOME;
+    let mut pin = 0u64;
+    let pin_cell = if pinned { std::ptr::addr_of_mut!(pin) } else { std::ptr::null_mut() };
+    // SAFETY: the plugin's cells as the ABI gives them (larp checks the call, and the pointers it
+    // is asked to read or fill, before anything runs).
+    let status = unsafe { super::script::script_call(program, offset, args, argc, ret, retc, pin_cell) };
+    if pin != 0 {
+        // SAFETY: a non-null ret of at least one cell (pinned), filled by the call.
+        let task = unsafe { ret.read() };
+        if status == super::script::OK && task != 0 {
+            PINS.lock().unwrap_or_else(|e| e.into_inner()).add(task, pin, super::now_ms());
+        } else {
+            // SAFETY: a pin larp's script_call made.
+            unsafe { super::script::script_unpin(pin) };
+        }
+    }
+    sdk_status(status)
+}
+
+unsafe extern "C" fn script_object_pin(object: u64, pin: *mut u64) -> i32 {
+    if pin.is_null() {
+        return E_INVALID_ARG;
+    }
+    release_stale_pins();
+    let taken = PINS.lock().unwrap_or_else(|e| e.into_inner()).take(object);
+    // SAFETY: the plugin's cell (checked non-null).
+    unsafe { pin.write(taken.unwrap_or(0)) };
+    if taken.is_some() {
+        return OK;
+    }
+    if !PIN_REFUSED.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            object = format_args!("{object:#x}"),
+            "shvi: an SDK plugin asked to pin an object no script call of its returned: larp pins only those (in time)"
+        );
+    }
     E_UNSUPPORTED
 }
 
-unsafe extern "C" fn script_object_pin(_: u64, _: *mut u64) -> i32 {
-    E_UNSUPPORTED
-}
-
-unsafe extern "C" fn script_object_unpin(_: u64) -> i32 {
-    E_UNSUPPORTED
+unsafe extern "C" fn script_object_unpin(pin: u64) -> i32 {
+    if !PINS.lock().unwrap_or_else(|e| e.into_inner()).give_back(pin) {
+        return E_INVALID_ARG;
+    }
+    // SAFETY: a pin larp's script_call made, taken by the plugin.
+    sdk_status(unsafe { super::script::script_unpin(pin) })
 }
 
 unsafe extern "C" fn hud_subtitle_show(_: *const c_char, _: i32) -> i32 {
@@ -631,5 +759,36 @@ mod tests {
         assert_eq!(resolve(engine_hash("SOMETHING_ELSE"), &names), Target::Nothing);
         assert_eq!(resolve(engine_hash("string_hash"), &names), Target::StringHash);
         assert_eq!(resolve(0x8A1A_5522_F534_D835, &names), Target::Native(0x8A1A_5522_F534_D835), "ids pass as they are");
+    }
+
+    #[test]
+    fn a_called_task_is_pinned_once_and_let_go_when_not_taken() {
+        let mut p = Pins(Vec::new());
+        p.add(0x1000, 7, 100);
+        p.add(0x2000, 8, 100);
+        assert_eq!(p.take(0x1000), Some(7));
+        assert_eq!(p.take(0x1000), None, "a pin is taken once");
+        assert_eq!(p.take(0x3000), None, "objects no call returned are not pinned");
+        assert!(p.stale(100 + PIN_CLAIM_MS - 1).is_empty());
+        assert_eq!(p.stale(100 + PIN_CLAIM_MS), vec![8], "the untaken pin goes, the taken one stays");
+        assert!(!p.give_back(8), "a pin let go is not the plugin's to give back");
+        assert!(p.give_back(7));
+        assert!(!p.give_back(7), "given back once");
+        assert!(p.0.is_empty());
+        // The same task again (an address reused): the latest pin is the one handed out.
+        p.add(0x1000, 9, 0);
+        p.add(0x1000, 10, 50);
+        assert_eq!(p.take(0x1000), Some(10));
+        assert_eq!(p.stale(PIN_CLAIM_MS), vec![9]);
+    }
+
+    #[test]
+    fn script_call_statuses_are_the_sdks() {
+        use super::super::script;
+        assert_eq!(sdk_status(script::OK), OK);
+        assert_eq!(sdk_status(script::NOT_READY), E_NOT_READY);
+        assert_eq!(sdk_status(script::UNSUPPORTED), E_UNSUPPORTED);
+        assert_eq!(sdk_status(script::INVALID), E_INVALID_ARG);
+        assert_eq!(sdk_status(script::FAILED), E_INVALID_ARG);
     }
 }
