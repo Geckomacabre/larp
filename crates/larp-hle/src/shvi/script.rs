@@ -397,16 +397,22 @@ fn vehicle_task_type_ok(program: usize) -> bool {
 }
 
 /// The vehicle wrapper's offset from the program's code: in a page of ours within 2 GiB after it
-/// (`script_call` takes an offset with bit 31 set for something else, not the VM). chiev-vi's other
-/// place, the zero tail of the program's committed view (for a host with no free pages), is not used:
-/// nothing shows that view is the program's own under larp.
+/// (`script_call` takes an offset with bit 31 set for something else, not the VM), else chiev-vi's
+/// other place, the zero tail of the program's committed view ([`vehicle_tail`]): larp reserves the
+/// whole title window, as VIctory does, so there is no free page.
 fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
     static PLACED: Mutex<Option<(usize, u32)>> = Mutex::new(None);
     let mut placed = PLACED.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((c, o)) = *placed
         && c == code
     {
-        return (o != 0).then_some(o);
+        if o != 0 {
+            return Some(o);
+        }
+        if !vehicle_task_type_ok(program) {
+            return None;
+        }
+        return vehicle_tail(program, code, &vehicle_wrapper());
     }
     if !vehicle_task_type_ok(program) {
         tracing::warn!("shvi: vehicle wrapper not made: the program's task type 0xAFA is not as expected");
@@ -460,11 +466,64 @@ fn vehicle_offset(program: usize, code: usize) -> Option<u32> {
         region = format_args!("{rb:#x}"),
         size = format_args!("{rs:#x}"),
         state = format_args!("{st:#x}"),
-        "shvi: vehicle wrapper not made: no free page within 2 GiB after the program's code"
+        "shvi: no free page within 2 GiB after the program's code; the vehicle wrapper goes in the program's zero tail (chiev-vi's place)"
     );
-    // Not tried again for this program (0 is never a wrapper's offset).
+    // No page looked for again for this program (0 is never a wrapper's offset); the tail is checked on every call.
     *placed = Some((code, 0));
-    None
+    vehicle_tail(program, code, &bytes)
+}
+
+/// chiev-vi's place for the wrapper when no page is free near the code (VIctory, larp): the last 256
+/// bytes of the committed read-write region holding the program's end (its code or its import table,
+/// whichever ends later), used only while they and the 4 KiB before them are zero or already hold the
+/// wrapper. Checked again on every call, never cached; nothing that is not zero is written over.
+fn vehicle_tail(program: usize, code: usize, bytes: &[u8; 35]) -> Option<u32> {
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    let imports = read::<usize>(program + PROGRAM_IMPORTS);
+    let count = read::<u32>(program + PROGRAM_IMPORT_COUNT);
+    let mut last = code + NATIVE_CODE_SIZE as usize;
+    if imports > last && count < 4096 {
+        last = last.max(imports + count as usize * 24);
+    }
+    // SAFETY: plain query of a zeroed structure.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { VirtualQuery(last as _, &mut m, std::mem::size_of_val(&m)) } == 0
+        || m.State != MEM_COMMIT
+        || m.Protect != PAGE_READWRITE
+    {
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(state = format_args!("{:#x}", m.State), protect = format_args!("{:#x}", m.Protect), "shvi: vehicle wrapper not made: the program's end is not in committed read-write memory");
+        }
+        return None;
+    }
+    let end = m.BaseAddress as usize + m.RegionSize;
+    let stub = end - 0x100;
+    if stub < last + 0x1000 || stub - code >= 0x8000_0000 {
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(last = format_args!("{last:#x}"), end = format_args!("{end:#x}"), "shvi: vehicle wrapper not made: no 4 KiB of tail after the program's end");
+        }
+        return None;
+    }
+    // SAFETY: [stub - 0x1000, end) lies in the committed read-write region just queried (stub - 0x1000 >= last).
+    let window = unsafe { std::slice::from_raw_parts((stub - 0x1000) as *const u8, 0x1100) };
+    let ours = window[0x1000..0x1000 + bytes.len()] == bytes[..];
+    if !ours {
+        if window.iter().any(|&b| b != 0) {
+            if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+                tracing::warn!(stub = format_args!("{stub:#x}"), "shvi: vehicle wrapper not made: the program's tail is not zero");
+            }
+            return None;
+        }
+        // SAFETY: zero bytes at the end of the program's committed view, as chiev-vi uses them.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), stub as *mut u8, bytes.len()) };
+        tracing::info!(
+            stub = format_args!("{stub:#x}"),
+            offset = format_args!("{:#x}", stub - code),
+            "shvi: vehicle wrapper made in the program's zero tail"
+        );
+    }
+    Some((stub - code) as u32)
 }
 
 // ---------------------------------------------------------------------------------------------
