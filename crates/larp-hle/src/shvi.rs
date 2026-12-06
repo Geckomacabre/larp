@@ -29,7 +29,7 @@
 //!
 //! A plugin that exports `larp_set_host` is also given [`LARP_API`]: larp's
 //! own additions for a mod menu (a panel drawn by the layer's overlay at a
-//! side of the picture and one in the bottom left corner, the title's input
+//! side of the picture and one in the bottom right corner, the title's input
 //! held while the menu is open, the host pads' buttons).
 
 use std::ffi::c_void;
@@ -448,7 +448,8 @@ pub struct LarpApi {
     /// the right, drawn as the settings menu is; the same text again changes nothing.
     pub menu_show: unsafe extern "C" fn(*const u8, u32, i32),
     pub menu_hide: unsafe extern "C" fn(),
-    /// `hud_show(rows, columns)`: a small panel in the bottom left corner.
+    /// `hud_show(rows, columns)`: a small panel in the bottom right corner
+    /// (clear of the title's map).
     pub hud_show: unsafe extern "C" fn(*const u8, u32),
     pub hud_hide: unsafe extern "C" fn(),
     /// `hold_input(1)` on every tick the menu is open: the title gets no input (a second without

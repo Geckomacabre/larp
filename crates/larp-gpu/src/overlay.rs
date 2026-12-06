@@ -2,7 +2,7 @@
 //! menu (`larp_hle::settings`) in the middle, the performance panel
 //! ([`perf`]) in the top left corner, the pipelines' progress
 //! (`crate::pipeline`) in the middle of the top, and a Script Hook VI menu
-//! (`larp_hle::shvi`) at a side with its small panel in the bottom left
+//! (`larp_hle::shvi`) at a side with its small panel in the bottom right
 //! corner, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
@@ -91,8 +91,8 @@ pub struct Panel {
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), its left
-/// or right side ([`show_at_side`]) and its bottom left corner
-/// ([`show_low`]).
+/// or right side ([`show_at_side`]) and its bottom right corner, clear of
+/// the title's map ([`show_low`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
@@ -204,13 +204,13 @@ pub fn hide_side() {
     take_away(Place::Side);
 }
 
-/// Shows `panel` in the bottom left corner from the next present on, in
+/// Shows `panel` in the bottom right corner from the next present on, in
 /// place of the one shown there: drawn as the corner's is.
 pub fn show_low(panel: Panel) {
     put(Place::Low, panel);
 }
 
-/// Shows no panel in the bottom left corner from the next present on.
+/// Shows no panel in the bottom right corner from the next present on.
 pub fn hide_low() {
     take_away(Place::Low);
 }
@@ -1053,7 +1053,7 @@ mod copy {
             Place::Top => ((width - f.Width) / 2, inset),
             Place::Side if SIDE_RIGHT.load(std::sync::atomic::Ordering::Relaxed) => (width - f.Width - inset, (height - f.Height) / 2),
             Place::Side => (inset, (height - f.Height) / 2),
-            Place::Low => (inset, height - f.Height - inset),
+            Place::Low => (width - f.Width - inset, height - f.Height - inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
