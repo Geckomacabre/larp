@@ -1,8 +1,9 @@
 //! Panels of text the layer draws over the frame it presents: the settings
 //! menu (`larp_hle::settings`) in the middle, the performance panel
-//! ([`perf`]) in the top left corner, and the pipelines' progress
-//! (`crate::pipeline`) in the middle of the top, each shown and hidden on
-//! its own.
+//! ([`perf`]) in the top left corner, the pipelines' progress
+//! (`crate::pipeline`) in the middle of the top, and a Script Hook VI menu
+//! (`larp_hle::shvi`) at a side with its small panel in the bottom left
+//! corner, each shown and hidden on its own.
 //! Drawn on the host side, at the output size, after the title's frame is
 //! copied into the swap chain's buffer.
 //!
@@ -89,15 +90,19 @@ pub struct Panel {
 
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
-/// ([`show_in_corner`]) and the middle of its top ([`show_at_top`]).
+/// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), its left
+/// or right side ([`show_at_side`]) and its bottom left corner
+/// ([`show_low`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
     Middle = 0,
     Corner = 1,
     Top = 2,
+    Side = 3,
+    Low = 4,
 }
 
-const PLACES: [Place; 3] = [Place::Middle, Place::Corner, Place::Top];
+const PLACES: [Place; 5] = [Place::Middle, Place::Corner, Place::Top, Place::Side, Place::Low];
 
 /// A place's panel: whether it shows, and the panel with its number (one
 /// more at each show, over all places).
@@ -118,7 +123,9 @@ enum Content {
     Painted(Painter),
 }
 
-static SLOTS: [Slot; 3] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 3];
+static SLOTS: [Slot; 5] = [const { Slot { shown: AtomicBool::new(false), panel: Mutex::new(None) } }; 5];
+/// Whether the side's panel stands at the right edge (else the left).
+static SIDE_RIGHT: AtomicBool = AtomicBool::new(false);
 /// Whether any panel shows: the one thing the present reads while none does.
 static SHOWN: AtomicBool = AtomicBool::new(false);
 /// Held while a place's flag and [`SHOWN`] change together, so that one
@@ -182,6 +189,30 @@ pub(crate) fn show_at_top(panel: Panel) {
 /// Shows no panel at the top from the next present on.
 pub(crate) fn hide_top() {
     take_away(Place::Top);
+}
+
+/// Shows `panel` at the left side (or the right, `right`), in the middle of
+/// its height, from the next present on, in place of the one shown there:
+/// drawn as the settings menu is, at the output's scale.
+pub fn show_at_side(panel: Panel, right: bool) {
+    SIDE_RIGHT.store(right, Ordering::Relaxed);
+    put(Place::Side, panel);
+}
+
+/// Shows no panel at the side from the next present on.
+pub fn hide_side() {
+    take_away(Place::Side);
+}
+
+/// Shows `panel` in the bottom left corner from the next present on, in
+/// place of the one shown there: drawn as the corner's is.
+pub fn show_low(panel: Panel) {
+    put(Place::Low, panel);
+}
+
+/// Shows no panel in the bottom left corner from the next present on.
+pub fn hide_low() {
+    take_away(Place::Low);
 }
 
 /// Whether a panel is to be drawn.
@@ -852,7 +883,7 @@ mod copy {
     use windows::Win32::Graphics::Direct3D12::*;
     use windows::Win32::Graphics::Dxgi::Common::*;
 
-    use super::{Look, PLACES, Panel, Place, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
+    use super::{Look, PLACES, Panel, Place, SIDE_RIGHT, SLOTS, Texel, encode, picture, raster, scale, size, squeeze, squeeze_of};
 
     /// A place's drawn panel: an upload buffer laid out as a texture of the
     /// back buffer's format, for one output, and the number of the panel in
@@ -885,7 +916,7 @@ mod copy {
         ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
     }
 
-    static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
+    static DRAWN: [Mutex<Option<Drawn>>; 5] = [const { Mutex::new(None) }; 5];
 
     fn texel(format: DXGI_FORMAT) -> Option<Texel> {
         Some(match format {
@@ -946,7 +977,16 @@ mod copy {
                     (s > 0).then_some(())?;
                     (raster(panel, Look::menu(s)), 0)
                 }
-                Place::Corner | Place::Top => {
+                Place::Side => {
+                    let s = scale(panel, width, height);
+                    (s > 0).then_some(())?;
+                    let look = Look::menu(s);
+                    let inset = look.px(CORNER_INSET);
+                    let (w, _) = size(panel, &look);
+                    (look.px(w) + 2 * inset <= width).then_some(())?;
+                    (raster(panel, look), inset)
+                }
+                Place::Corner | Place::Top | Place::Low => {
                     let look = Look::corner(corner_scale(height));
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
@@ -1011,6 +1051,9 @@ mod copy {
             Place::Middle => ((width - f.Width) / 2, (height - f.Height) / 2),
             Place::Corner => (inset, inset),
             Place::Top => ((width - f.Width) / 2, inset),
+            Place::Side if SIDE_RIGHT.load(std::sync::atomic::Ordering::Relaxed) => (width - f.Width - inset, (height - f.Height) / 2),
+            Place::Side => (inset, (height - f.Height) / 2),
+            Place::Low => (inset, height - f.Height - inset),
         };
         let from = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.

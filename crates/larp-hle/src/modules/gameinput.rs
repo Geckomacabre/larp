@@ -737,6 +737,7 @@ impl Hub {
             // `LARP_TRAINER=1`: publish host pad buttons to Z-ROX's shared page and hold menu buttons while open.
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
+            script_menu::BUTTONS.store(all_buttons, Ordering::Relaxed);
             if held_by_trainer != 0 {
                 for pad in pads.iter_mut().flatten() {
                     pad.buttons &= !held_by_trainer;
@@ -752,7 +753,7 @@ impl Hub {
         let keys = perf_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
-        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
+        let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input() || script_menu::holds();
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1686,6 +1687,36 @@ mod host {
         }
     }
 
+}
+
+/// A Script Hook VI menu (`crate::shvi`, `LARP_SHVI=1`): it reads the host pads' buttons here
+/// (all pads together, as polled, before anything is held back), and while it says it is open
+/// the title gets no input at all, as with the settings menu. The menu says so again on every
+/// script tick; a second without it (the script stopped, the title loading) ends the hold.
+pub(crate) mod script_menu {
+    use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    use std::sync::LazyLock;
+    use std::time::Instant;
+
+    pub static BUTTONS: AtomicU32 = AtomicU32::new(0);
+    /// Milliseconds (since [`START`]) when the menu last said it is open; 0 for closed.
+    static OPEN_AT: AtomicU64 = AtomicU64::new(0);
+    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
+
+    fn now_ms() -> u64 {
+        START.elapsed().as_millis() as u64 + 1
+    }
+
+    /// The menu is open (`true`, said again each tick) or closed.
+    pub fn set_open(open: bool) {
+        OPEN_AT.store(if open { now_ms() } else { 0 }, Ordering::Relaxed);
+    }
+
+    /// Whether the title is to get no input from this poll.
+    pub fn holds() -> bool {
+        let at = OPEN_AT.load(Ordering::Relaxed);
+        at != 0 && now_ms().saturating_sub(at) < 1000
+    }
 }
 
 /// `LARP_TRAINER=1` (off by default): a page shared with a mod menu running inside the title

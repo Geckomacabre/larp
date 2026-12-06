@@ -26,6 +26,11 @@
 //! `apps/scripthookvi`, unchanged, its table is [`Api`]) is loaded and given
 //! [`API`]; then every `*.asi` in its `scripts` folder. The native list and
 //! anything else made from the title stay there, never in this tree.
+//!
+//! A plugin that exports `larp_set_host` is also given [`LARP_API`]: larp's
+//! own additions for a mod menu (a panel drawn by the layer's overlay at a
+//! side of the picture and one in the bottom left corner, the title's input
+//! held while the menu is open, the host pads' buttons).
 
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -426,6 +431,149 @@ pub static API: Api = Api {
     log,
 };
 
+// ---------------------------------------------------------------------------------------------
+// Larp's additions for plugins: a menu drawn by the layer's overlay
+
+/// Version of [`LarpApi`].
+pub const LARP_API_VERSION: u32 = 1;
+
+/// The table given to a plugin that exports `larp_set_host(const LarpApi*) -> int`, right after
+/// it loads: what a mod menu needs that Script Hook VI has not (VI Menu, `vimenu.asi`). Fields are
+/// only added at the end, with `size` growing.
+#[repr(C)]
+pub struct LarpApi {
+    pub version: u32,
+    pub size: u32,
+    /// `menu_show(rows, columns, right)`: a panel ([`panel_of`]'s text form) at the left side, or
+    /// the right, drawn as the settings menu is; the same text again changes nothing.
+    pub menu_show: unsafe extern "C" fn(*const u8, u32, i32),
+    pub menu_hide: unsafe extern "C" fn(),
+    /// `hud_show(rows, columns)`: a small panel in the bottom left corner.
+    pub hud_show: unsafe extern "C" fn(*const u8, u32),
+    pub hud_hide: unsafe extern "C" fn(),
+    /// `hold_input(1)` on every tick the menu is open: the title gets no input (a second without
+    /// it ends the hold); `hold_input(0)` ends it at once.
+    pub hold_input: unsafe extern "C" fn(i32),
+    /// The host pads' buttons (GameInput's bits), all pads together, read even while held.
+    pub pad_buttons: unsafe extern "C" fn() -> u32,
+}
+
+/// A panel from its text form: a row a line, its first character the band (`H` a head, `T` a
+/// title, `S` the selected row, `P` plain, `R` a rule), then its spans, each `\x1f`, the column,
+/// `\x1e`, the tone, `\x1e`, the text. A tone is `h` heading, `t` text, `d` dim, `v` value, `f`
+/// fixed, `n` now, `l` later, or `#rrggbb`. What does not parse is left out.
+pub fn panel_of(text: &str, columns: u32) -> larp_gpu::overlay::Panel {
+    use larp_gpu::overlay::{Band, Panel, Row, Span, Tone};
+    let tone = |t: &str| match t {
+        "h" => Some(Tone::Heading),
+        "t" => Some(Tone::Text),
+        "d" => Some(Tone::Dim),
+        "v" => Some(Tone::Value),
+        "f" => Some(Tone::Fixed),
+        "n" => Some(Tone::Now),
+        "l" => Some(Tone::Later),
+        _ => {
+            let hex = t.strip_prefix('#').filter(|h| h.len() == 6)?;
+            let v = u32::from_str_radix(hex, 16).ok()?;
+            Some(Tone::Rgb([(v >> 16) as u8, (v >> 8) as u8, v as u8]))
+        }
+    };
+    let rows = text
+        .split('\n')
+        .filter_map(|line| {
+            let mut parts = line.split('\x1f');
+            let band = match parts.next()? {
+                "H" => Band::Head,
+                "T" => Band::Title,
+                "S" => Band::Selected,
+                "P" => Band::Plain,
+                "R" => Band::Rule,
+                _ => return None,
+            };
+            let spans = parts
+                .filter_map(|span| {
+                    let mut f = span.splitn(3, '\x1e');
+                    let column = f.next()?.parse::<u16>().ok()?;
+                    let tone = tone(f.next()?)?;
+                    Some(Span { column, text: f.next()?.to_string(), tone })
+                })
+                .collect();
+            Some(Row { band, spans })
+        })
+        .collect();
+    Panel { columns: columns.clamp(8, 160) as u16, rows }
+}
+
+/// The text a place shows now (`None`: hidden), so that the same text again draws nothing anew.
+static MENU_SHOWN: Mutex<Option<(Vec<u8>, u32, i32)>> = Mutex::new(None);
+static HUD_SHOWN: Mutex<Option<(Vec<u8>, u32, i32)>> = Mutex::new(None);
+
+/// `true` if `now` differs from what `shown` holds (which then holds `now`).
+fn changed(shown: &Mutex<Option<(Vec<u8>, u32, i32)>>, now: Option<(Vec<u8>, u32, i32)>) -> bool {
+    let mut s = shown.lock().unwrap_or_else(|e| e.into_inner());
+    if *s == now {
+        return false;
+    }
+    *s = now;
+    true
+}
+
+/// The bytes of a plugin's NUL-terminated string (none for null).
+///
+/// # Safety
+/// `text` is null or NUL-terminated.
+unsafe fn bytes_of(text: *const u8) -> Option<Vec<u8>> {
+    // SAFETY: the caller's promise.
+    (!text.is_null()).then(|| unsafe { std::ffi::CStr::from_ptr(text.cast()) }.to_bytes().to_vec())
+}
+
+unsafe extern "C" fn menu_show(rows: *const u8, columns: u32, right: i32) {
+    // SAFETY: the plugin's string.
+    let Some(text) = (unsafe { bytes_of(rows) }) else { return };
+    if changed(&MENU_SHOWN, Some((text.clone(), columns, right))) {
+        larp_gpu::overlay::show_at_side(panel_of(&String::from_utf8_lossy(&text), columns), right != 0);
+    }
+}
+
+unsafe extern "C" fn menu_hide() {
+    if changed(&MENU_SHOWN, None) {
+        larp_gpu::overlay::hide_side();
+    }
+}
+
+unsafe extern "C" fn hud_show(rows: *const u8, columns: u32) {
+    // SAFETY: the plugin's string.
+    let Some(text) = (unsafe { bytes_of(rows) }) else { return };
+    if changed(&HUD_SHOWN, Some((text.clone(), columns, 0))) {
+        larp_gpu::overlay::show_low(panel_of(&String::from_utf8_lossy(&text), columns));
+    }
+}
+
+unsafe extern "C" fn hud_hide() {
+    if changed(&HUD_SHOWN, None) {
+        larp_gpu::overlay::hide_low();
+    }
+}
+
+unsafe extern "C" fn hold_input(on: i32) {
+    crate::modules::gameinput::script_menu::set_open(on != 0);
+}
+
+unsafe extern "C" fn pad_buttons() -> u32 {
+    crate::modules::gameinput::script_menu::BUTTONS.load(Ordering::Relaxed)
+}
+
+pub static LARP_API: LarpApi = LarpApi {
+    version: LARP_API_VERSION,
+    size: std::mem::size_of::<LarpApi>() as u32,
+    menu_show,
+    menu_hide,
+    hud_show,
+    hud_hide,
+    hold_input,
+    pad_buttons,
+};
+
 fn wide_nul(p: &std::path::Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     p.as_os_str().encode_wide().chain(Some(0)).collect()
@@ -471,6 +619,14 @@ fn load_plugins() -> usize {
         } else {
             tracing::info!(path = %p.display(), "shvi: plugin loaded");
             loaded += 1;
+            // Larp's additions, for a plugin that asks for them.
+            // SAFETY: a loaded module and a NUL-terminated name.
+            if let Some(f) = unsafe { GetProcAddress(m, c"larp_set_host".as_ptr().cast()) } {
+                // SAFETY: larp_set_host(const LarpApi*) -> int, the plugin's export.
+                let f: unsafe extern "C" fn(*const LarpApi) -> i32 = unsafe { std::mem::transmute(f) };
+                let took = unsafe { f(&LARP_API) };
+                tracing::info!(path = %p.display(), took, "shvi: plugin given larp's menu functions (version {LARP_API_VERSION})");
+            }
         }
     }
     loaded
@@ -505,4 +661,26 @@ pub unsafe fn install(base: usize, size: usize) {
     READY.store(true, Ordering::Release);
     println!("mods           Script Hook VI on: {plugins} plugin script(s) from {} (LARP_SHVI)", folder().display());
     tracing::info!(plugins, "shvi: Script Hook VI installed (LARP_SHVI=1)");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::panel_of;
+    use larp_gpu::overlay::{Band, Tone};
+
+    #[test]
+    fn panel_text_form() {
+        let text = "H\x1f1\x1eh\x1eVI Menu\nT\x1f1\x1e#5db6e5\x1eMAIN MENU\x1f30\x1et\x1e1 / 3\nS\x1f1\x1eh\x1eGod Mode\x1f32\x1ev\x1e[x]\nP\x1f1\x1ed\x1eOff\nR\nX\x1f1\x1et\x1ebad band\nP\x1fzz\x1et\x1ebad column\x1f2\x1eq\x1ebad tone";
+        let p = panel_of(text, 36);
+        assert_eq!(p.columns, 36);
+        let bands: Vec<_> = p.rows.iter().map(|r| r.band.clone()).collect();
+        assert_eq!(bands, [Band::Head, Band::Title, Band::Selected, Band::Plain, Band::Rule, Band::Plain]);
+        assert_eq!(p.rows[1].spans[0].tone, Tone::Rgb([0x5d, 0xb6, 0xe5]));
+        assert_eq!(p.rows[1].spans[1].column, 30);
+        assert_eq!(p.rows[2].spans[1].text, "[x]");
+        assert_eq!(p.rows[2].spans[1].tone, Tone::Value);
+        assert!(p.rows[4].spans.is_empty());
+        assert!(p.rows[5].spans.is_empty(), "a span that does not parse is left out");
+        assert_eq!(panel_of("", 2).columns, 8);
+    }
 }
