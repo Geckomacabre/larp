@@ -123,6 +123,12 @@ pub unsafe fn install(base: usize, size: usize) {
     }
 }
 
+/// Where photos go, the console screenshot's too
+/// (`crate::modules::display`): see [`photo_folder`].
+pub(crate) fn folder() -> PathBuf {
+    PHOTO_FOLDER.get_or_init(photo_folder).clone()
+}
+
 /// The folder photos go to: `LARP_PHOTO_DIR`, else `larp photos` in the
 /// user's Pictures folder (where Windows has it, OneDrive's included).
 fn photo_folder() -> PathBuf {
