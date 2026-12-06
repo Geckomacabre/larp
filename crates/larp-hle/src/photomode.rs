@@ -1,0 +1,325 @@
+//! Photo mode with wider look limits and photos kept on this computer
+//! (`LARP_PHOTO_UNLOCKED=1`, off by default; RVAs from the preferred base
+//! `0x140000000`, the bytes at each place changed checked first).
+//!
+//! The title's photo mode camera (class `0x7fcbdb51`, vtable `0x63d95c0`)
+//! stays where the gameplay camera was and turns only within limits its
+//! update (`0x3220c70`) clamps to: heading `[+0xc30, +0xc34]` (about
+//! ±0.12 rad) and pitch `[+0xc40, +0xc44]` (about 0 to 0.09 rad). Two of its
+//! parts rewrite those limits every frame (the calls to `0x306e20` for
+//! `+0xae0` and `+0xb80`), just before the clamps. The second call is hooked
+//! here: once it returns, while photo mode is on (the state at
+//! `[0xa02d000]` is 2), the heading limits become a full turn and the pitch
+//! limits as much as keeps the view between ±83° from level.
+//!
+//! Photos are kept on this computer: the console's photo store is not
+//! there, so the title's save of a photo never finished ("couldn't save").
+//! When a script starts a photo (`BEGIN_TAKE_HIGH_QUALITY_PHOTO`, its
+//! handler's call of `0x3c368f0`), the picture shown two presents later is
+//! saved whole as a PNG ([`larp_gpu::capture::photo`]) in `LARP_PHOTO_DIR`, or
+//! `larp photos` in the user's Pictures folder. The title's own save
+//! (`SAVE_HIGH_QUALITY_PHOTO`) is not started and reports it started, and
+//! its status (`GET_STATUS_OF_SAVE_HIGH_QUALITY_PHOTO`) reports done (0).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use larp_loader::callhook::{self, Regs};
+
+/// The camera's update: `lea rcx, [rsi + 0xb80]; xor edx, edx; call 0x306e20`.
+const LIMITS_CALL_SITE: usize = 0x0322_0cef;
+const LIMITS_UPDATE: usize = 0x0030_6e20;
+const SITE_HEAD: usize = 0x0322_0ce6;
+const SITE_HEAD_BYTES: [u8; 9] = [0x48, 0x8d, 0x8e, 0x80, 0x0b, 0x00, 0x00, 0x31, 0xd2];
+/// The clamps that follow: `vmovss xmm3, [rsi + 0xc34]; vmovss xmm2, [rsi + 0xc30]`
+/// and `vmovss xmm2, [rsi + 0xc44]; vmovss xmm1, [rsi + 0xc40]`.
+const HEADING_CLAMP: usize = 0x0322_0d4a;
+const HEADING_CLAMP_BYTES: [u8; 16] =
+    [0xc5, 0xfa, 0x10, 0x9e, 0x34, 0x0c, 0, 0, 0xc5, 0xfa, 0x10, 0x96, 0x30, 0x0c, 0, 0];
+const PITCH_CLAMP: usize = 0x0322_0d76;
+const PITCH_CLAMP_BYTES: [u8; 16] =
+    [0xc5, 0xfa, 0x10, 0x96, 0x44, 0x0c, 0, 0, 0xc5, 0xfa, 0x10, 0x8e, 0x40, 0x0c, 0, 0];
+
+/// The part whose update is hooked sits at `camera + 0xb80`.
+const PART_OFF: u64 = 0xb80;
+/// The camera's forward row, its heading / pitch limits and its pitch.
+const FORWARD_Z: u64 = 0x38;
+const HEADING_MIN: u64 = 0xc30;
+const HEADING_MAX: u64 = 0xc34;
+const PITCH_MIN: u64 = 0xc40;
+const PITCH_MAX: u64 = 0xc44;
+const PITCH: u64 = 0xc64;
+
+/// The pointer to photo mode's state object; its first dword is 2 while on.
+const PHOTO_STATE: usize = 0x0a02_d000;
+const PHOTO_ON: u32 = 2;
+
+/// How far the view may tilt from level, either way (83°).
+const MAX_TILT: f32 = 1.45;
+
+/// `BEGIN_TAKE_HIGH_QUALITY_PHOTO`'s handler (`0x3c05cc0`) calls the take here.
+const TAKE_CALL_SITE: usize = 0x03c0_5cde;
+const TAKE: usize = 0x03c3_68f0;
+/// `SAVE_HIGH_QUALITY_PHOTO`'s handler (`0x3c12140`): `call 0x3c28a10`, its
+/// byte result the native's; made `mov al, 1` (started).
+const SAVE_CALL_SITE: usize = 0x03c1_215e;
+const SAVE_CALL: [u8; 5] = [0xe8, 0xad, 0x68, 0x01, 0x00];
+const SAVE_STARTED: [u8; 5] = [0xb0, 0x01, 0x90, 0x90, 0x90];
+/// `GET_STATUS_OF_SAVE_HIGH_QUALITY_PHOTO`'s handler (`0x3c0c7c0`):
+/// `call 0x3c2dce0`, its dword result the native's (0 done, 1 busy, 2
+/// failed); made `xor eax, eax` (done).
+const SAVE_STATUS_CALL_SITE: usize = 0x03c0_c7de;
+const SAVE_STATUS_CALL: [u8; 5] = [0xe8, 0xfd, 0x14, 0x02, 0x00];
+const SAVE_DONE: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90];
+
+/// Where photos go.
+static PHOTO_FOLDER: OnceLock<PathBuf> = OnceLock::new();
+
+static BASE: AtomicUsize = AtomicUsize::new(0);
+static AFTER: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    /// Limit updates under way on this thread: `(real_ret, camera)`.
+    static CALLS: RefCell<Vec<(u64, u64)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `LARP_PHOTO_UNLOCKED=1`.
+pub fn wanted() -> bool {
+    std::env::var("LARP_PHOTO_UNLOCKED").is_ok_and(|v| v.trim() == "1")
+}
+
+fn ptr_ok(at: u64) -> bool {
+    at >= 0x1_0000 && (at >> 47) == 0 && (at & 3) == 0
+}
+
+/// The pitch limits that keep the view within `±MAX_TILT` of level, given
+/// the camera's forward row height now (`forward_z`) and its pitch now (its
+/// view's pitch is the base pitch plus that): `(min, max)`, with
+/// `min <= 0 <= max` so the view the camera started with always stays allowed.
+pub(crate) fn pitch_limits(forward_z: f32, pitch: f32) -> (f32, f32) {
+    let base = if forward_z.is_finite() && pitch.is_finite() {
+        forward_z.clamp(-1.0, 1.0).asin() - pitch
+    } else {
+        0.0
+    };
+    ((-MAX_TILT - base).min(0.0), (MAX_TILT - base).max(0.0))
+}
+
+/// Hooks the camera's limit update and the photo natives when
+/// `LARP_PHOTO_UNLOCKED=1`.
+///
+/// # Safety
+/// `base` is the mapped title image of `size` bytes, and no title thread runs yet.
+pub unsafe fn install(base: usize, size: usize) {
+    if !wanted() {
+        return;
+    }
+    // SAFETY: the caller's promise.
+    unsafe {
+        install_look(base, size);
+        install_photos(base, size);
+    }
+}
+
+/// The folder photos go to: `LARP_PHOTO_DIR`, else `larp photos` in the
+/// user's Pictures folder (where Windows has it, OneDrive's included).
+fn photo_folder() -> PathBuf {
+    if let Some(dir) = std::env::var_os("LARP_PHOTO_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let pictures = pictures_folder()
+        .or_else(|| std::env::var_os("USERPROFILE").map(|home| PathBuf::from(home).join("Pictures")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    pictures.join("larp photos")
+}
+
+/// The user's Pictures folder, as Explorer's shell folders name it.
+fn pictures_folder() -> Option<PathBuf> {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW};
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders");
+    let value = wide("My Pictures");
+    let mut buffer = vec![0u16; 1024];
+    let mut bytes = (buffer.len() * 2) as u32;
+    // SAFETY: terminated strings and a buffer of `bytes` bytes. An
+    // expandable value comes back expanded (`RRF_RT_REG_SZ` without
+    // `RRF_NOEXPAND`).
+    let status = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            value.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buffer.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if status != 0 {
+        return None;
+    }
+    let len = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    let path = String::from_utf16_lossy(&buffer[..len]);
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Photos kept on this computer (see the module).
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_photos(base: usize, size: usize) {
+    if TAKE_CALL_SITE.max(SAVE_CALL_SITE).max(SAVE_STATUS_CALL_SITE) + 5 > size || TAKE >= size {
+        tracing::warn!("photo mode: not this title build (image too small): photos not kept");
+        return;
+    }
+    let folder = PHOTO_FOLDER.get_or_init(photo_folder);
+    // The take first: without it, a save reported done would keep nothing.
+    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
+    if let Err(e) = unsafe { callhook::redirect_call(base + TAKE_CALL_SITE, base + TAKE, taking_photo) } {
+        tracing::warn!(error = %e, "photo mode: photo take not hooked, photos not kept");
+        return;
+    }
+    // SAFETY: the caller's promise; each refuses unless the call is there.
+    let patched = unsafe {
+        callhook::patch_bytes(base + SAVE_CALL_SITE, &SAVE_CALL, &SAVE_STARTED)
+            .and_then(|()| callhook::patch_bytes(base + SAVE_STATUS_CALL_SITE, &SAVE_STATUS_CALL, &SAVE_DONE))
+    };
+    match patched {
+        Ok(()) => {
+            println!("mods           photo mode photos saved to {} (LARP_PHOTO_UNLOCKED)", folder.display());
+            tracing::info!(folder = %folder.display(), "photo mode: photos are saved here as PNG files");
+        }
+        // The take stays hooked: photos are still written, the title just says it could not save.
+        Err(e) => tracing::warn!(
+            error = %e,
+            folder = %folder.display(),
+            "photo mode: the title's save not replaced; photos are saved here but the title says it could not"
+        ),
+    }
+}
+
+/// Before the title takes a photo: larp takes its own of the picture shown.
+unsafe extern "C" fn taking_photo(_regs: *mut Regs) {
+    let _ = std::panic::catch_unwind(|| {
+        if let Some(folder) = PHOTO_FOLDER.get() {
+            larp_gpu::capture::photo(folder.clone());
+            tracing::debug!("photo mode: a photo is being taken");
+        }
+    });
+}
+
+/// The camera's look limits widened (see the module).
+///
+/// # Safety
+/// As [`install`].
+unsafe fn install_look(base: usize, size: usize) {
+    if PITCH_CLAMP + PITCH_CLAMP_BYTES.len() > size {
+        tracing::warn!("photo mode: not this title build (image too small): look limits kept");
+        return;
+    }
+    // SAFETY: inside the mapped image (checked above).
+    let at = |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
+    if at(SITE_HEAD, SITE_HEAD_BYTES.len()) != SITE_HEAD_BYTES
+        || at(HEADING_CLAMP, HEADING_CLAMP_BYTES.len()) != HEADING_CLAMP_BYTES
+        || at(PITCH_CLAMP, PITCH_CLAMP_BYTES.len()) != PITCH_CLAMP_BYTES
+    {
+        tracing::warn!("photo mode: not this title build (camera update differs): look limits kept");
+        return;
+    }
+    let stub = match callhook::after_stub(limits_updated) {
+        Ok(stub) => stub,
+        Err(e) => {
+            tracing::warn!(error = %e, "photo mode: look limits kept (after_stub failed)");
+            return;
+        }
+    };
+    AFTER.store(stub, Ordering::Relaxed);
+    BASE.store(base, Ordering::Release);
+    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
+    match unsafe { callhook::redirect_call(base + LIMITS_CALL_SITE, base + LIMITS_UPDATE, limits_updating) } {
+        Ok(()) => {
+            println!("mods           photo mode look limits widened (LARP_PHOTO_UNLOCKED)");
+            tracing::info!("photo mode: look limits widened, a full turn and ±83° (LARP_PHOTO_UNLOCKED=1)");
+        }
+        Err(e) => tracing::warn!(error = %e, "photo mode: limit update not hooked, look limits kept"),
+    }
+}
+
+/// Photo mode is on.
+fn photo_on(base: usize) -> bool {
+    // SAFETY: a global of the mapped image; the object it points to is checked.
+    unsafe {
+        let s = ((base + PHOTO_STATE) as *const u64).read_volatile();
+        ptr_ok(s) && (s as *const u32).read_volatile() == PHOTO_ON
+    }
+}
+
+/// Before the part at `camera + 0xb80` rewrites the limits: while photo mode
+/// is on, its return is taken so [`limits_updated`] can widen them.
+unsafe extern "C" fn limits_updating(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers and stack return slot.
+    let regs = unsafe { &mut *regs };
+    let base = BASE.load(Ordering::Acquire);
+    let camera = regs.rcx.wrapping_sub(PART_OFF);
+    if base == 0 || !ptr_ok(camera) || !std::panic::catch_unwind(|| photo_on(base)).unwrap_or(false) {
+        return;
+    }
+    CALLS.with(|c| c.borrow_mut().push((regs.ret, camera)));
+    regs.ret = AFTER.load(Ordering::Relaxed) as u64;
+}
+
+unsafe extern "C" fn limits_updated(_rax: u64, slot: *mut u64) {
+    let Some((ret, camera)) = CALLS.with(|c| c.borrow_mut().pop()) else {
+        std::process::abort();
+    };
+    // SAFETY: the after stub's return-address slot on the stack.
+    unsafe { *slot = ret };
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the photo mode camera being updated (`rsi` of its update),
+        // its fields at the offsets its update reads.
+        unsafe {
+            let f = |off: u64| (camera + off) as *mut f32;
+            let (lo, hi) = pitch_limits(f(FORWARD_Z).read(), f(PITCH).read());
+            f(HEADING_MIN).write(-std::f32::consts::PI);
+            f(HEADING_MAX).write(std::f32::consts::PI);
+            f(PITCH_MIN).write(lo);
+            f(PITCH_MAX).write(hi);
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_TILT, pitch_limits};
+
+    #[test]
+    fn level_camera_tilts_either_way() {
+        let (lo, hi) = pitch_limits(0.0, 0.0);
+        assert!((lo + MAX_TILT).abs() < 1e-6 && (hi - MAX_TILT).abs() < 1e-6);
+    }
+
+    #[test]
+    fn limits_follow_the_base_pitch() {
+        // Seen in game: forward z 0.178 with pitch 0.09 (base about 0.089 rad up).
+        let (lo, hi) = pitch_limits(0.178, 0.09);
+        let base = 0.178f32.asin() - 0.09;
+        assert!((base + lo + MAX_TILT).abs() < 1e-5, "lowest view {}", base + lo);
+        assert!((base + hi - MAX_TILT).abs() < 1e-5, "highest view {}", base + hi);
+    }
+
+    #[test]
+    fn the_starting_view_stays_allowed() {
+        for (z, p) in [(0.99, -0.5), (-0.99, 0.5), (1.0, 0.0), (-1.0, 0.0)] {
+            let (lo, hi) = pitch_limits(z, p);
+            assert!(lo <= 0.0 && hi >= 0.0, "{z} {p}: {lo} {hi}");
+        }
+    }
+
+    #[test]
+    fn bad_reads_fall_back_to_level() {
+        assert_eq!(pitch_limits(f32::NAN, 0.0), (-MAX_TILT, MAX_TILT));
+        assert_eq!(pitch_limits(0.0, f32::INFINITY), (-MAX_TILT, MAX_TILT));
+    }
+}

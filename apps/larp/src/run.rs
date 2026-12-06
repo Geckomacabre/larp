@@ -232,6 +232,10 @@ pub fn run(
     // Script Hook VI (`LARP_SHVI=1`, off by default), ported from Darner.
     // SAFETY: as above.
     unsafe { larp_hle::shvi::install(image.base(), image.info().size_of_image as usize) };
+    // Photo mode: photos saved on this computer, the fixed camera's look
+    // limits widened (`LARP_PHOTO_UNLOCKED=1`, off by default).
+    // SAFETY: as above.
+    unsafe { larp_hle::photomode::install(image.base(), image.info().size_of_image as usize) };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
