@@ -738,6 +738,7 @@ impl Hub {
             let all_buttons = pads.iter().flatten().fold(0u32, |b, p| b | p.buttons);
             let held_by_trainer = menu_share::exchange(all_buttons);
             script_menu::BUTTONS.store(all_buttons, Ordering::Relaxed);
+            script_menu::store_axes(&pads);
             if held_by_trainer != 0 {
                 for pad in pads.iter_mut().flatten() {
                     pad.buttons &= !held_by_trainer;
@@ -821,6 +822,8 @@ impl State {
         // A plugin's presses (larp API version 3) on every pad, after the hold above: the menu
         // that presses them has let go of input by then.
         let pressed = script_menu::pressed();
+        // What a plugin keeps from the title (larp API version 4), the same way.
+        let held = script_menu::held();
         for (slot, pad) in pads.into_iter().chain([fallback]).enumerate() {
             // The keyboard also presses every connected pad: hosts list
             // pads that press nothing (a keyboard's analog-joystick
@@ -828,7 +831,7 @@ impl State {
             // stand-in is gone, so a title waiting on "its" pad (at its
             // start screen) never heard the keyboard.
             let keys = self.taps[slot].poll(typed, capture && pad.is_some(), now);
-            let pad = pad.map(|p| with_keys(p, &keys)).map(|mut p| {
+            let pad = pad.map(|p| script_menu::hold_back(with_keys(p, &keys), held)).map(|mut p| {
                 p.buttons |= pressed;
                 p
             });
@@ -1745,14 +1748,120 @@ pub(crate) mod script_menu {
         }
     }
 
+    /// The host pads' triggers and sticks (larp API version 4), as `f32` bits: left trigger,
+    /// right trigger (0 to 1), left x, left y, right x, right y (-1 to 1, up positive). Of all
+    /// pads, the value furthest from rest; read before anything is held back.
+    static AXES: [AtomicU32; 6] = [const { AtomicU32::new(0) }; 6];
+
+    pub(super) fn store_axes(pads: &[Option<super::PadState>]) {
+        let mut out = [0f32; 6];
+        for p in pads.iter().flatten() {
+            let now = [p.left_trigger, p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y];
+            for (o, v) in out.iter_mut().zip(now) {
+                if v.abs() > o.abs() {
+                    *o = v;
+                }
+            }
+        }
+        for (a, v) in AXES.iter().zip(out) {
+            a.store(v.to_bits(), Ordering::Relaxed);
+        }
+    }
+
+    /// The axes [`store_axes`] last stored.
+    pub fn axes() -> [f32; 6] {
+        std::array::from_fn(|i| f32::from_bits(AXES[i].load(Ordering::Relaxed)))
+    }
+
+    /// Axes bits for [`hold`]: the left trigger, the right trigger, the left stick, the right stick.
+    pub const HOLD_LEFT_TRIGGER: u32 = 1;
+    pub const HOLD_RIGHT_TRIGGER: u32 = 2;
+    pub const HOLD_LEFT_STICK: u32 = 4;
+    pub const HOLD_RIGHT_STICK: u32 = 8;
+
+    /// What a plugin keeps from the title (larp API version 4): buttons in the low half, axes
+    /// bits in the high; and when it last said so.
+    static HOLD: AtomicU64 = AtomicU64::new(0);
+    static HOLD_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// The title gets none of `buttons` (GameInput bits) nor of `axes` (the `HOLD_*` bits), until
+    /// the plugin says otherwise; (0, 0) lets go.
+    pub fn hold(buttons: u32, axes: u32) {
+        HOLD_AT.store(if buttons | axes == 0 { 0 } else { now_ms() }, Ordering::Relaxed);
+        HOLD.store(u64::from(buttons) | u64::from(axes) << 32, Ordering::Relaxed);
+    }
+
+    /// The (buttons, axes) a plugin holds now: none once a second passed without it saying so
+    /// again (a plugin gone or stuck lets go by itself).
+    pub fn held() -> (u32, u32) {
+        let at = HOLD_AT.load(Ordering::Relaxed);
+        if at != 0 && now_ms().saturating_sub(at) < 1000 {
+            let h = HOLD.load(Ordering::Relaxed);
+            (h as u32, (h >> 32) as u32)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// `pad` without what [`held`] said.
+    pub(super) fn hold_back(mut pad: super::PadState, (buttons, axes): (u32, u32)) -> super::PadState {
+        pad.buttons &= !buttons;
+        if axes & HOLD_LEFT_TRIGGER != 0 {
+            pad.left_trigger = 0.0;
+        }
+        if axes & HOLD_RIGHT_TRIGGER != 0 {
+            pad.right_trigger = 0.0;
+        }
+        if axes & HOLD_LEFT_STICK != 0 {
+            pad.left_x = 0.0;
+            pad.left_y = 0.0;
+        }
+        if axes & HOLD_RIGHT_STICK != 0 {
+            pad.right_x = 0.0;
+            pad.right_y = 0.0;
+        }
+        pad
+    }
+
     #[cfg(test)]
     mod tests {
+        use super::super::PadState;
+
         #[test]
         fn a_press_holds_until_let_go() {
             super::press(0x400 | 0x40);
             assert_eq!(super::pressed(), 0x440);
             super::press(0);
             assert_eq!(super::pressed(), 0);
+        }
+
+        #[test]
+        fn axes_are_the_furthest_from_rest_of_all_pads() {
+            let a = PadState { left_trigger: 0.2, left_x: -0.9, right_y: 0.5, ..PadState::default() };
+            let b = PadState { left_trigger: 0.7, left_x: 0.3, right_y: -0.6, ..PadState::default() };
+            super::store_axes(&[Some(a), None, Some(b)]);
+            assert_eq!(super::axes(), [0.7, 0.0, -0.9, 0.0, 0.0, -0.6]);
+        }
+
+        #[test]
+        fn a_hold_keeps_its_buttons_and_axes_from_the_title_until_let_go() {
+            let pad = PadState {
+                buttons: 0x4 | 0x40,
+                left_trigger: 1.0,
+                right_trigger: 1.0,
+                left_x: 0.5,
+                left_y: -0.5,
+                right_x: 0.25,
+                right_y: 0.75,
+            };
+            super::hold(0x4, super::HOLD_LEFT_STICK | super::HOLD_RIGHT_TRIGGER);
+            let held = super::held();
+            assert_eq!(held, (0x4, super::HOLD_LEFT_STICK | super::HOLD_RIGHT_TRIGGER));
+            let p = super::hold_back(pad, held);
+            assert_eq!(p, PadState { buttons: 0x40, right_trigger: 0.0, left_x: 0.0, left_y: 0.0, ..pad });
+            super::hold(0, 0);
+            assert_eq!(super::held(), (0, 0));
+            assert_eq!(super::hold_back(pad, super::held()), pad);
         }
     }
 }

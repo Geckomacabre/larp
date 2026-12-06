@@ -441,8 +441,9 @@ pub static API: Api = Api {
 // ---------------------------------------------------------------------------------------------
 // Larp's additions for plugins: a menu drawn by the layer's overlay
 
-/// Version of [`LarpApi`] (2: `script_call`, `script_unpin`).
-pub const LARP_API_VERSION: u32 = 3;
+/// Version of [`LarpApi`] (2: `script_call`, `script_unpin`; 3: `pad_press`; 4: `pad_axes`,
+/// `pad_hold`).
+pub const LARP_API_VERSION: u32 = 4;
 
 /// The table given to a plugin that exports `larp_set_host(const LarpApi*) -> int`, right after
 /// it loads: what a mod menu needs that Script Hook VI has not (VI Menu, `vimenu.asi`). Fields are
@@ -473,6 +474,14 @@ pub struct LarpApi {
     /// as if held, until the next call (0 lets go). A press not said again within a second ends.
     /// Not part of [`pad_buttons`](Self::pad_buttons): the host's own buttons only.
     pub pad_press: unsafe extern "C" fn(u32),
+    /// Version 4. `pad_axes(out)`: the host pads' triggers and sticks into six floats: left
+    /// trigger, right trigger (0 to 1), left x, left y, right x, right y (-1 to 1, up positive);
+    /// of all pads, the value furthest from rest. Read even while held, as `pad_buttons`.
+    pub pad_axes: unsafe extern "C" fn(*mut f32),
+    /// Version 4. `pad_hold(buttons, axes)`: what of the host pads the title does not get:
+    /// GameInput button bits, and axes bits (1 the left trigger, 2 the right, 4 the left stick, 8
+    /// the right stick). Said again each tick; a second without it ends the hold, (0, 0) at once.
+    pub pad_hold: unsafe extern "C" fn(u32, u32),
 }
 
 /// A panel from its text form: a row a line, its first character the band (`H` a head, `T` a
@@ -584,6 +593,19 @@ unsafe extern "C" fn pad_press(buttons: u32) {
     crate::modules::gameinput::script_menu::press(buttons);
 }
 
+unsafe extern "C" fn pad_axes(out: *mut f32) {
+    if out.is_null() {
+        return;
+    }
+    let axes = crate::modules::gameinput::script_menu::axes();
+    // SAFETY: the plugin's six floats.
+    unsafe { std::ptr::copy_nonoverlapping(axes.as_ptr(), out, axes.len()) };
+}
+
+unsafe extern "C" fn pad_hold(buttons: u32, axes: u32) {
+    crate::modules::gameinput::script_menu::hold(buttons, axes);
+}
+
 pub static LARP_API: LarpApi = LarpApi {
     version: LARP_API_VERSION,
     size: std::mem::size_of::<LarpApi>() as u32,
@@ -596,6 +618,8 @@ pub static LARP_API: LarpApi = LarpApi {
     script_call: script::script_call,
     script_unpin: script::script_unpin,
     pad_press,
+    pad_axes,
+    pad_hold,
 };
 
 fn wide_nul(p: &std::path::Path) -> Vec<u16> {
