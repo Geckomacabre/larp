@@ -84,6 +84,24 @@ pub const PED: u32 = 0x1_8247;
 pub const OBJECT: u32 = 0x1_BE38;
 /// Not an offset: the vehicle wrapper built here (13 cells: the 96-byte request and a cancellation token).
 pub const VEHICLE: u32 = 0xFFFF_FF01;
+/// Not an offset: chiev-vi's player switch (their core's sentinel 0xFFFFFF04): 2 cells, a person's 16-byte
+/// reference; 1 return (1 switched, 2 already the player, 0 refused). See [`become_person`].
+pub const BECOME: u32 = 0xFFFF_FF04;
+/// `object*(const ref16*)`: the engine's resolver of a reference to its ped (IsA(CPed), else 0). Its bytes at
+/// [0, 6), [10, 14) and [15, 35); a call and a jump's offsets between.
+const RESOLVE_PED: usize = 0x526_E340;
+const RESOLVE_PED_HEAD: [u8; 6] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0xE8];
+const RESOLVE_PED_MID: [u8; 4] = [0x48, 0x85, 0xC0, 0x74];
+const RESOLVE_PED_TAIL: [u8; 20] =
+    [0x48, 0x89, 0xC6, 0x48, 0x8B, 0x00, 0xBA, 0x59, 0x16, 0x82, 0x94, 0x48, 0x89, 0xF1, 0xFF, 0x50, 0x08, 0x84, 0xC0, 0x74];
+/// `(ped, on)`: sets or clears a ped's player flag (+0x31 bit 0x10) and rebuilds its control for it.
+const SET_PLAYER_FLAG: usize = 0xCA_4970;
+const SET_PLAYER_FLAG_HEAD: [u8; 8] = [0x8A, 0x41, 0x31, 0x41, 0x89, 0xD0, 0x84, 0xD2];
+/// `(ped)`: stores the ped as the player's and registers it with the player systems.
+const SET_PLAYER_PED: usize = 0x56F_AD00;
+const SET_PLAYER_PED_HEAD: [u8; 11] = [0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8D, 0x0D];
+/// The player's ped (PLAYER_PED_ID and GET_PLAYER_PED(0) return it).
+const PLAYER_PED: usize = 0xAB5_6E38;
 
 /// The ped wrapper's bytecode: copies 13 caller cells, appends its closed task type, calls a 14-cell native.
 const PED_WRAPPER: [u8; 35] = [
@@ -279,6 +297,10 @@ struct HeapSave([u32; 16]);
 /// Runs `q` on `thread`; `None` leaves it waiting (this thread does not link the program).
 unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
     let base = BASE.load(Ordering::Relaxed);
+    if q.offset == BECOME {
+        // SAFETY: on the owner thread at an outermost return, where chiev-vi's core runs it too.
+        return Some(unsafe { become_person(base, &q.args) });
+    }
     let Some(program) = find_program(thread, q.program) else {
         NO_PROGRAM_N.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -362,6 +384,59 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         );
     }
     Some((OK, ret, pin_id))
+}
+
+/// chiev-vi's player switch (gta6_profile.cpp `SehBecome`, build 1794606036): the person's reference
+/// resolved to a ped by the engine's own resolver, then as the game's own switch does it (0x104BFC1,
+/// 0x56FACA0): the old player's flag cleared, the person's set, the person stored as the player. The
+/// person is controlled from then on; the old character stays where it was, with the game's AI.
+unsafe fn become_person(base: usize, args: &[u64; 16]) -> (i32, [u64; 4], u64) {
+    // SAFETY: inside the mapped image (the RVAs are this build's, checked byte for byte here).
+    let bytes = |rva: usize, n: usize| unsafe { std::slice::from_raw_parts((base + rva) as *const u8, n) };
+    let resolve = bytes(RESOLVE_PED, 35);
+    if resolve[..6] != RESOLVE_PED_HEAD
+        || resolve[10..14] != RESOLVE_PED_MID
+        || resolve[15..35] != RESOLVE_PED_TAIL
+        || bytes(SET_PLAYER_FLAG, SET_PLAYER_FLAG_HEAD.len()) != SET_PLAYER_FLAG_HEAD
+        || bytes(SET_PLAYER_PED, SET_PLAYER_PED_HEAD.len()) != SET_PLAYER_PED_HEAD
+    {
+        tracing::warn!("shvi: player switch refused: the engine's switch functions differ on this build");
+        return (UNSUPPORTED, [0; 4], 0);
+    }
+    if args[0] == 0 {
+        return (OK, [0; 4], 0);
+    }
+    let reference = [args[0], args[1]];
+    // SAFETY: this build's functions (bytes checked above), called as the engine calls them, on the
+    // game's script thread between script calls.
+    unsafe {
+        let resolve: extern "system" fn(*const u64) -> usize = std::mem::transmute(base + RESOLVE_PED);
+        let npc = resolve(reference.as_ptr());
+        if npc == 0 {
+            tracing::info!(reference = format_args!("{:x}:{:x}", args[0], args[1]), "shvi: player switch: the reference is no person");
+            return (OK, [0; 4], 0);
+        }
+        let slot = (base + PLAYER_PED) as *mut usize;
+        let before = slot.read();
+        if before == npc {
+            return (OK, [2, 0, 0, 0], 0);
+        }
+        let set_flag: extern "system" fn(usize, bool) = std::mem::transmute(base + SET_PLAYER_FLAG);
+        let set_player: extern "system" fn(usize) = std::mem::transmute(base + SET_PLAYER_PED);
+        if before != 0 {
+            set_flag(before, false);
+        }
+        set_flag(npc, true);
+        set_player(npc);
+        let after = slot.read();
+        tracing::info!(
+            before = format_args!("{before:#x}"),
+            after = format_args!("{after:#x}"),
+            person = format_args!("{npc:#x}"),
+            "shvi: player switch (chiev-vi's) ran"
+        );
+        (OK, [u64::from(after == npc), 0, 0, 0], 0)
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -592,7 +667,7 @@ unsafe fn unpin_now(pin: u64) {
 // What plugins call
 
 /// The calls allowed: `(offset, argc, retc)` in program 0x48391B87.
-const ALLOWED: [(u32, u32, u32); 3] = [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1)];
+const ALLOWED: [(u32, u32, u32); 4] = [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1)];
 
 /// `script_call(program, offset, args, argc, ret, retc, pin)`: runs a script function of the title's
 /// (one of [`ALLOWED`]) on a script thread under heap 2 and waits for it (the calling plugin script
