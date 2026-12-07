@@ -1,13 +1,23 @@
 //! Diagnostic (`LARP_PHOTO_WATCH=1`, with `LARP_PHOTO_UNLOCKED=1`): who
 //! writes the free photo camera's wanted place (`+0x3b50`), its pivot
-//! (`+0x35b0`) and its place (`+0x50`). Debug-register write watches are set
-//! on the thread that updates the camera; each new writer is logged once
-//! with the call sites found near the top of its stack.
+//! (`+0x35b0`), its place (`+0x50`) and its focal length (`+0x4970`, the
+//! zoom). Debug-register write watches are set on the thread that updates
+//! the camera; each new writer is logged once with the call sites found near
+//! the top of its stack.
+//!
+//! Also, read only: the photo cameras' and the director's fields are dumped
+//! once ([`dump_once`]) and compared each frame ([`fields`]); a field that
+//! changes is logged with its old and new value (its first few changes),
+//! then each time it goes past the lowest or highest value seen so far, so
+//! dragging a menu slider end to end logs the field it drives and its range.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-const WATCHED: [(u64, &str); 3] = [(0x3b50, "wanted place"), (0x35b0, "pivot"), (0x50, "place")];
+const WATCHED: [(u64, &str); 4] =
+    [(0x3b50, "wanted place"), (0x35b0, "pivot"), (0x50, "place"), (0x4970, "focal length")];
 const SLOTS: usize = 64;
 const FRAMES: usize = 12;
 /// After this many hits the thread that hits stops watching.
@@ -58,9 +68,10 @@ pub fn arm(base: usize, size: usize, camera: u64) {
             ctx.Dr0 = camera + WATCHED[0].0;
             ctx.Dr1 = camera + WATCHED[1].0;
             ctx.Dr2 = camera + WATCHED[2].0;
+            ctx.Dr3 = camera + WATCHED[3].0;
             ctx.Dr6 = 0;
-            // L0..L2 on; each RW = 01 (writes), LEN = 11 (4 bytes).
-            ctx.Dr7 = (1 | 4 | 16) | (0b1101 << 16) | (0b1101 << 20) | (0b1101 << 24);
+            // L0..L3 on; each RW = 01 (writes), LEN = 11 (4 bytes).
+            ctx.Dr7 = (1 | 4 | 16 | 64) | (0b1101 << 16) | (0b1101 << 20) | (0b1101 << 24) | (0b1101 << 28);
             SetThreadContext(GetCurrentThread(), &ctx) != 0
         }
     };
@@ -82,7 +93,7 @@ pub fn report() {
         }
         LOGGED.store(i + 1, Ordering::Relaxed);
         let which = (key >> 56) as usize;
-        let what = (0..3).filter(|b| which & (1 << b) != 0).map(|b| WATCHED[b].1).collect::<Vec<_>>().join("+");
+        let what = (0..4).filter(|b| which & (1 << b) != 0).map(|b| WATCHED[b].1).collect::<Vec<_>>().join("+");
         let at = key & ((1 << 56) - 1);
         let stack = (0..FRAMES)
             .map(|f| STACKS[i * FRAMES + f].load(Ordering::Relaxed))
@@ -106,10 +117,10 @@ unsafe extern "system" fn on_step(info: *mut windows_sys::Win32::System::Diagnos
     use windows_sys::Win32::System::Diagnostics::Debug::{EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH};
     // SAFETY: the system's exception record and context for this thread.
     let (code, ctx) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, &mut *(*info).ContextRecord) };
-    if code != EXCEPTION_SINGLE_STEP || ctx.Dr6 & 7 == 0 {
+    if code != EXCEPTION_SINGLE_STEP || ctx.Dr6 & 0xf == 0 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let which = ctx.Dr6 & 7;
+    let which = ctx.Dr6 & 0xf;
     ctx.Dr6 = 0;
     if COUNT.fetch_add(1, Ordering::Relaxed) >= MAX_HITS {
         ctx.Dr7 = 0;
@@ -153,4 +164,110 @@ unsafe extern "system" fn on_step(info: *mut windows_sys::Win32::System::Diagnos
     }
     HITS[i].store(key, Ordering::Release);
     EXCEPTION_CONTINUE_EXECUTION
+}
+
+/// A watched field: its last value, the lowest and highest seen, how often
+/// it changed and how many lines it has logged.
+struct Field {
+    last: u32,
+    min: f32,
+    max: f32,
+    changes: u32,
+    logged: u32,
+}
+
+/// Changes logged with old and new value before only new extremes are.
+const FIRST_CHANGES: u32 = 6;
+/// Lines one field may log in all (a camera's place changes every frame).
+const MAX_LINES: u32 = 64;
+
+struct Watched {
+    /// The object each kind of thing was last read from.
+    objects: HashMap<&'static str, u64>,
+    fields: HashMap<(&'static str, u64), Field>,
+    dumped: HashSet<(&'static str, u64)>,
+}
+
+static WATCHED_FIELDS: Mutex<Option<Watched>> = Mutex::new(None);
+
+fn with_watched(f: impl FnOnce(&mut Watched)) {
+    let mut guard = WATCHED_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
+    let w = guard.get_or_insert_with(|| Watched { objects: HashMap::new(), fields: HashMap::new(), dumped: HashSet::new() });
+    f(w);
+}
+
+/// Logs the `len` bytes at `at` once (per `what` and address), eight
+/// dwords a line, as floats and as hex.
+///
+/// # Safety
+/// `at..at + len` is readable memory.
+pub unsafe fn dump_once(what: &'static str, at: u64, len: u64) {
+    let mut first = false;
+    with_watched(|w| first = w.dumped.insert((what, at)));
+    if !first {
+        return;
+    }
+    for line in (0..len).step_by(32) {
+        let words: Vec<u32> = (line..(line + 32).min(len))
+            .step_by(4)
+            // SAFETY: the caller's promise.
+            .map(|off| unsafe { ((at + off) as *const u32).read_unaligned() })
+            .collect();
+        let floats = words.iter().map(|&b| format!("{:.4}", f32::from_bits(b))).collect::<Vec<_>>().join(" ");
+        let hex = words.iter().map(|b| format!("{b:08x}")).collect::<Vec<_>>().join(" ");
+        tracing::info!(what, at = format_args!("{at:#x}"), off = format_args!("{line:#x}"), floats, hex, "photo watch: dump");
+    }
+}
+
+/// Compares the dwords of `ranges` (offsets `[from, to)` from `at`) with
+/// the last frame's; logs a changed field's first changes (old and new)
+/// and then each new lowest or highest value.
+///
+/// # Safety
+/// Every range is readable memory from `at`.
+pub unsafe fn fields(what: &'static str, at: u64, ranges: &[(u64, u64)]) {
+    with_watched(|w| {
+        let moved = w.objects.insert(what, at).is_some_and(|was| was != at);
+        if moved {
+            tracing::info!(what, at = format_args!("{at:#x}"), "photo watch: a new object (its fields compared from here)");
+        }
+        for &(from, to) in ranges {
+            for off in (from..to).step_by(4) {
+                // SAFETY: the caller's promise.
+                let now = unsafe { ((at + off) as *const u32).read_volatile() };
+                let v = f32::from_bits(now);
+                let field = w.fields.entry((what, off)).or_insert(Field { last: now, min: v, max: v, changes: 0, logged: 0 });
+                if moved {
+                    field.last = now;
+                    continue;
+                }
+                if field.last == now {
+                    continue;
+                }
+                let old = field.last;
+                field.last = now;
+                field.changes += 1;
+                let lower = v < field.min;
+                let higher = v > field.max;
+                field.min = field.min.min(v);
+                field.max = field.max.max(v);
+                if field.logged >= MAX_LINES || (field.changes > FIRST_CHANGES && !lower && !higher) {
+                    continue;
+                }
+                field.logged += 1;
+                tracing::info!(
+                    what,
+                    off = format_args!("{off:#x}"),
+                    old = f32::from_bits(old),
+                    new = v,
+                    old_hex = format_args!("{old:08x}"),
+                    new_hex = format_args!("{now:08x}"),
+                    min = field.min,
+                    max = field.max,
+                    changes = field.changes,
+                    "photo watch: field changed"
+                );
+            }
+        }
+    });
 }
