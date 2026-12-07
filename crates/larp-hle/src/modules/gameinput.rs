@@ -755,6 +755,8 @@ impl Hub {
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input() || script_menu::holds();
+        // A plugin's menu driven by the keyboard (larp API version 5): no keys for the title, pads as they are.
+        let keys = if script_menu::keys_held() { Vec::new() } else { keys };
         let events = self.state().poll(&self.devices, pads, keys, blocked);
         stats::polled();
         self.deliver(events);
@@ -1724,6 +1726,20 @@ pub(crate) mod script_menu {
     /// Whether the title is to get no input from this poll.
     pub fn holds() -> bool {
         let at = OPEN_AT.load(Ordering::Relaxed);
+        at != 0 && now_ms().saturating_sub(at) < 1000
+    }
+
+    /// Milliseconds when a plugin last said the keyboard is its own (larp API version 5); 0: not.
+    static KEYS_AT: AtomicU64 = AtomicU64::new(0);
+
+    /// The keyboard is the plugin's (`true`, said again each tick), or the title's again.
+    pub fn set_keys_held(held: bool) {
+        KEYS_AT.store(if held { now_ms() } else { 0 }, Ordering::Relaxed);
+    }
+
+    /// Whether the title is to get no keys from this poll (the pads still reach it).
+    pub fn keys_held() -> bool {
+        let at = KEYS_AT.load(Ordering::Relaxed);
         at != 0 && now_ms().saturating_sub(at) < 1000
     }
 

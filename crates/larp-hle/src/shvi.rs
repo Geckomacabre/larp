@@ -475,8 +475,8 @@ pub static API: Api = Api {
 // Larp's additions for plugins: a menu drawn by the layer's overlay
 
 /// Version of [`LarpApi`] (2: `script_call`, `script_unpin`; 3: `pad_press`; 4: `pad_axes`,
-/// `pad_hold`).
-pub const LARP_API_VERSION: u32 = 4;
+/// `pad_hold`; 5: `hold_keys`).
+pub const LARP_API_VERSION: u32 = 5;
 
 /// The table given to a plugin that exports `larp_set_host(const LarpApi*) -> int`, right after
 /// it loads: what a mod menu needs that Script Hook VI has not (VI Menu, `vimenu.asi`). Fields are
@@ -515,6 +515,10 @@ pub struct LarpApi {
     /// GameInput button bits, and axes bits (1 the left trigger, 2 the right, 4 the left stick, 8
     /// the right stick). Said again each tick; a second without it ends the hold, (0, 0) at once.
     pub pad_hold: unsafe extern "C" fn(u32, u32),
+    /// Version 5. `hold_keys(1)` on every tick: the title gets no keyboard (nor what the keyboard
+    /// presses on the pads) while the pads still reach it, so a menu driven by the keyboard leaves
+    /// a controller playing. A second without it ends the hold; `hold_keys(0)` ends it at once.
+    pub hold_keys: unsafe extern "C" fn(i32),
 }
 
 /// A panel from its text form: a row a line, its first character the band (`H` a head, `T` a
@@ -639,6 +643,10 @@ unsafe extern "C" fn pad_hold(buttons: u32, axes: u32) {
     crate::modules::gameinput::script_menu::hold(buttons, axes);
 }
 
+unsafe extern "C" fn hold_keys(on: i32) {
+    crate::modules::gameinput::script_menu::set_keys_held(on != 0);
+}
+
 pub static LARP_API: LarpApi = LarpApi {
     version: LARP_API_VERSION,
     size: std::mem::size_of::<LarpApi>() as u32,
@@ -653,6 +661,7 @@ pub static LARP_API: LarpApi = LarpApi {
     pad_press,
     pad_axes,
     pad_hold,
+    hold_keys,
 };
 
 fn wide_nul(p: &std::path::Path) -> Vec<u16> {
