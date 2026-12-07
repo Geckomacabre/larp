@@ -38,6 +38,7 @@ pub mod runtime;
 pub mod mapmouse;
 pub mod nativetrace;
 pub mod photomode;
+pub mod cheats;
 pub mod photowatch;
 pub mod settings;
 pub mod shvi;

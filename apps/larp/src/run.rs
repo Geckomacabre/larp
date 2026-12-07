@@ -236,6 +236,9 @@ pub fn run(
     // limits widened (`LARP_PHOTO_UNLOCKED=1`, off by default).
     // SAFETY: as above.
     unsafe { larp_hle::photomode::install(image.base(), image.info().size_of_image as usize) };
+    // Cheat codes in any save, the save's cheat unlock answered yes (`LARP_CHEATS_UNLOCKED=1`, off by default).
+    // SAFETY: as above.
+    unsafe { larp_hle::cheats::install(image.base(), image.info().size_of_image as usize) };
     // The scripts' native calls recorded (`LARP_NATIVE_TRACE=<file>`, a diagnostic).
     // SAFETY: as above.
     unsafe { larp_hle::nativetrace::install(image.base(), image.info().size_of_image as usize) };
