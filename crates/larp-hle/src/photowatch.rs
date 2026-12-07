@@ -1,15 +1,18 @@
 //! Diagnostic (`LARP_PHOTO_WATCH=1`, with `LARP_PHOTO_UNLOCKED=1`): who
 //! writes the free photo camera's wanted place (`+0x3b50`), its pivot
-//! (`+0x35b0`), its place (`+0x50`) and its focal length (`+0x4970`, the
-//! zoom). Debug-register write watches are set on the thread that updates
+//! (`+0x35b0`), the distance it is asked to keep (`+0x6d04`, capped at
+//! 10 m) and its focal length (`+0x4970`, the zoom). Debug-register write watches are set on the thread that updates
 //! the camera; each new writer is logged once with the call sites found near
 //! the top of its stack.
 //!
 //! Also, read only: the photo cameras' and the director's fields are dumped
 //! once ([`dump_once`]) and compared each frame ([`fields`]); a field that
 //! changes is logged with its old and new value (its first few changes),
-//! then each time it goes past the lowest or highest value seen so far, so
-//! dragging a menu slider end to end logs the field it drives and its range.
+//! then each time it goes past the lowest or highest value seen so far (up
+//! to a number of lines a field), and every few seconds a summary line per
+//! field that changed since the last (lowest, highest, last value, how
+//! often), so dragging a menu slider end to end logs the field it drives and
+//! its whole range however long the drag.
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
@@ -17,7 +20,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 const WATCHED: [(u64, &str); 4] =
-    [(0x3b50, "wanted place"), (0x35b0, "pivot"), (0x50, "place"), (0x4970, "focal length")];
+    [(0x3b50, "wanted place"), (0x35b0, "pivot"), (0x6d04, "asked distance"), (0x4970, "focal length")];
 const SLOTS: usize = 64;
 const FRAMES: usize = 12;
 /// After this many hits the thread that hits stops watching.
@@ -186,13 +189,25 @@ struct Watched {
     objects: HashMap<&'static str, u64>,
     fields: HashMap<(&'static str, u64), Field>,
     dumped: HashSet<(&'static str, u64)>,
+    /// When the last summary was logged, and each field's change count then.
+    summary_at: Option<std::time::Instant>,
+    summarized: HashMap<(&'static str, u64), u32>,
 }
+
+/// How often the per-field summary is logged.
+const SUMMARY_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 static WATCHED_FIELDS: Mutex<Option<Watched>> = Mutex::new(None);
 
 fn with_watched(f: impl FnOnce(&mut Watched)) {
     let mut guard = WATCHED_FIELDS.lock().unwrap_or_else(|e| e.into_inner());
-    let w = guard.get_or_insert_with(|| Watched { objects: HashMap::new(), fields: HashMap::new(), dumped: HashSet::new() });
+    let w = guard.get_or_insert_with(|| Watched {
+        objects: HashMap::new(),
+        fields: HashMap::new(),
+        dumped: HashSet::new(),
+        summary_at: None,
+        summarized: HashMap::new(),
+    });
     f(w);
 }
 
@@ -269,5 +284,26 @@ pub unsafe fn fields(what: &'static str, at: u64, ranges: &[(u64, u64)]) {
                 );
             }
         }
+        summarize(w);
     });
+}
+
+/// Every `SUMMARY_EVERY`: one line per field that changed since the last summary.
+fn summarize(w: &mut Watched) {
+    let now = std::time::Instant::now();
+    if w.summary_at.is_some_and(|at| now.duration_since(at) < SUMMARY_EVERY) {
+        return;
+    }
+    w.summary_at = Some(now);
+    let mut changed: Vec<_> = w
+        .fields
+        .iter()
+        .filter(|(key, field)| field.changes > 0 && w.summarized.get(*key) != Some(&field.changes))
+        .map(|(&key, field)| (key, field.min, field.max, f32::from_bits(field.last), field.changes))
+        .collect();
+    changed.sort_by(|a, b| a.0.cmp(&b.0));
+    for ((what, off), min, max, last, changes) in changed {
+        w.summarized.insert((what, off), changes);
+        tracing::info!(what, off = format_args!("{off:#x}"), min, max, last, changes, "photo watch: field range");
+    }
 }

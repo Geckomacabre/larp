@@ -179,6 +179,27 @@ const FOV_NO_LENS: f32 = 45.0;
 const DIRECTOR_CALL_SITE: usize = 0x00be_078a;
 const DIRECTOR_UPDATE: usize = 0x0322_3910;
 
+/// Limits the director fills in as photo mode starts (seen in game, ten
+/// floats from `+0x3d0`): `+0x3d8` / `+0x3dc` the zoom's narrowest and
+/// widest field of view (20° and 49.55°, the free camera's focal length
+/// stayed between 68 and 26 mm), `+0x3e0` / `+0x3e4` the pitch (±90°) and
+/// `+0x3f4` 10 (the free camera's 10 m). Widened before each of its updates.
+const DIRECTOR_FOV_MIN: u64 = 0x3d8;
+const DIRECTOR_FOV_MAX: u64 = 0x3dc;
+const DIRECTOR_RANGE: u64 = 0x3f4;
+/// What the zoom may reach (degrees): within [`FOV_MIN`, `FOV_MAX`].
+const ZOOM_FOV_MIN: f32 = 0.2;
+const ZOOM_FOV_MAX: f32 = 160.0;
+/// The free camera's lens (`+0x4950`, its focal length at `+0x20`) keeps
+/// the focal length between `+0x30` and `+0x34` (`0x306fd0`); widened to
+/// these (mm), which give about 170° and 0.07°.
+const LENS_MIN: u64 = 0x4980;
+const LENS_MAX: u64 = 0x4984;
+const LENS_MIN_MM: f32 = 1.0;
+const LENS_MAX_MM: f32 = 10_000.0;
+static DIRECTOR_LOGGED: AtomicUsize = AtomicUsize::new(0);
+static LENS_LOGGED: AtomicUsize = AtomicUsize::new(0);
+
 /// The most photos the title keeps (`0x199A58B6202B1C44`'s handler
 /// `0x3c0b9e0`: `mov qword [rax], 0x20`); scripts refuse a photo when the
 /// count (`_GET_CURRENT_NUMBER_OF_LOCAL_PHOTOS`) is not below it and show
@@ -290,12 +311,14 @@ unsafe fn install_free_camera(base: usize, size: usize) {
         Ok(()) => tracing::info!(min = FOV_MIN, max = FOV_MAX, "photo mode: the free camera's field of view is no longer kept within 1-130°"),
         Err(e) => tracing::warn!(error = %e, "photo mode: the free camera's field of view kept within 1-130°"),
     }
-    if crate::photowatch::wanted() {
-        // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
-        match unsafe { callhook::redirect_call(base + DIRECTOR_CALL_SITE, base + DIRECTOR_UPDATE, director_updating) } {
-            Ok(()) => tracing::info!("photo watch: the photo camera director's fields are watched"),
-            Err(e) => tracing::warn!(error = %e, "photo watch: director update not hooked"),
-        }
+    // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
+    match unsafe { callhook::redirect_call(base + DIRECTOR_CALL_SITE, base + DIRECTOR_UPDATE, director_updating) } {
+        Ok(()) => tracing::info!(
+            zoom_min = ZOOM_FOV_MIN,
+            zoom_max = ZOOM_FOV_MAX,
+            "photo mode: the director's zoom and 10 m limits are widened as it updates"
+        ),
+        Err(e) => tracing::warn!(error = %e, "photo mode: director update not hooked, its zoom and range limits kept"),
     }
     // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
     match unsafe { callhook::redirect_call(base + FREE_UPDATE_CALL_SITE, base + FREE_UPDATE_CALL, free_camera_updating) } {
@@ -392,18 +415,65 @@ unsafe extern "C" fn free_fov(focal: f32) -> f32 {
     fov_for(focal)
 }
 
-/// Before the photo camera director's update: its fields watched (`LARP_PHOTO_WATCH=1`).
+/// The director's zoom limits (narrowest, widest field of view, degrees)
+/// widened when they look like such limits; `None` when left alone.
+pub(crate) fn wider_zoom(narrow: f32, wide: f32) -> Option<(f32, f32)> {
+    let limits = narrow.is_finite() && wide.is_finite() && 0.0 < narrow && narrow < wide && wide < 180.0;
+    (limits && (narrow > ZOOM_FOV_MIN || wide < ZOOM_FOV_MAX)).then(|| (narrow.min(ZOOM_FOV_MIN), wide.max(ZOOM_FOV_MAX)))
+}
+
+/// The lens' focal length limits (mm) widened when they look like such
+/// limits; `None` when left alone.
+pub(crate) fn wider_lens(min: f32, max: f32) -> Option<(f32, f32)> {
+    let limits = min.is_finite() && max.is_finite() && 0.0 < min && min <= max && max < 1.0e6;
+    (limits && (min > LENS_MIN_MM || max < LENS_MAX_MM)).then(|| (min.min(LENS_MIN_MM), max.max(LENS_MAX_MM)))
+}
+
+/// Before the photo camera director's update: while photo mode is on, its
+/// zoom limits and its 10 m are widened; its fields watched with
+/// `LARP_PHOTO_WATCH=1`.
 unsafe extern "C" fn director_updating(regs: *mut Regs) {
     // SAFETY: `callhook`'s saved volatile registers.
     let director = unsafe { (*regs).rcx };
-    if !ptr_ok(director) {
+    let base = BASE.load(Ordering::Acquire);
+    if base == 0 || !ptr_ok(director) {
         return;
     }
     let _ = std::panic::catch_unwind(|| {
-        // SAFETY: the director being updated; its fields up to `+0x440`, which its update uses.
+        // SAFETY: the director being updated; its fields up to `+0x440`,
+        // which its update uses, and its metadata (`+0x270`), which it reads.
         unsafe {
-            crate::photowatch::dump_once("director", director, 0x440);
-            crate::photowatch::fields("director", director, &[(0x380, 0x440)]);
+            if crate::photowatch::wanted() {
+                crate::photowatch::dump_once("director", director, 0x440);
+                crate::photowatch::fields("director", director, &[(0x380, 0x440)]);
+                let meta = ((director + 0x270) as *const u64).read();
+                if ptr_ok(meta) {
+                    crate::photowatch::dump_once("director metadata", meta, 0x100);
+                }
+            }
+            if !photo_on(base) {
+                return;
+            }
+            let f = |off: u64| (director + off) as *mut f32;
+            let (narrow, wide, range) = (f(DIRECTOR_FOV_MIN).read(), f(DIRECTOR_FOV_MAX).read(), f(DIRECTOR_RANGE).read());
+            let zoom = wider_zoom(narrow, wide);
+            let widen_range = range == FREE_RANGE_WAS;
+            if (zoom.is_some() || widen_range) && DIRECTOR_LOGGED.swap(director as usize, Ordering::Relaxed) != director as usize {
+                tracing::info!(
+                    director = format_args!("{director:#x}"),
+                    narrow,
+                    wide,
+                    range,
+                    "photo mode: the director's limits as the title set them (zoom field of view, range)"
+                );
+            }
+            if let Some((lo, hi)) = zoom {
+                f(DIRECTOR_FOV_MIN).write(lo);
+                f(DIRECTOR_FOV_MAX).write(hi);
+            }
+            if widen_range {
+                f(DIRECTOR_RANGE).write(FREE_RANGE);
+            }
         }
     });
 }
@@ -438,7 +508,7 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
                 crate::photowatch::fields(
                     "free camera",
                     camera,
-                    &[(0x20, 0x80), (0x4960, 0x4980), (0x59a0, 0x59b0), (0x6d00, 0x6d08), (0x6f08, 0x6f78)],
+                    &[(0x20, 0x80), (0x4960, 0x4990), (0x59a0, 0x59b0), (0x6d00, 0x6d08), (0x6f08, 0x6f78)],
                 );
             }
             if FREE_META_SEEN.swap(meta as usize, Ordering::Relaxed) != meta as usize {
@@ -457,6 +527,15 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
                 if f(off).read() == FREE_RANGE_WAS {
                     f(off).write(FREE_RANGE);
                 }
+            }
+            let lens = |off: u64| (camera + off) as *mut f32;
+            let (lo, hi) = (lens(LENS_MIN).read(), lens(LENS_MAX).read());
+            if let Some((wlo, whi)) = wider_lens(lo, hi) {
+                if LENS_LOGGED.swap(camera as usize, Ordering::Relaxed) != camera as usize {
+                    tracing::info!(min = lo, max = hi, "photo mode: the free camera's focal length limits as the title set them (mm)");
+                }
+                lens(LENS_MIN).write(wlo);
+                lens(LENS_MAX).write(whi);
             }
             past_the_cap(camera);
         }
@@ -725,6 +804,22 @@ mod tests {
         assert_eq!(fov_for(0.0), 45.0);
         assert_eq!(fov_for(f32::NAN), 45.0);
         assert_eq!(fov_for(-5.0), FOV_MIN);
+    }
+
+    #[test]
+    fn zoom_and_lens_limits_widen() {
+        use super::{LENS_MAX_MM, LENS_MIN_MM, ZOOM_FOV_MAX, ZOOM_FOV_MIN, wider_lens, wider_zoom};
+        // Seen in game: 20° to 49.55°.
+        assert_eq!(wider_zoom(20.0, 49.550_28), Some((ZOOM_FOV_MIN, ZOOM_FOV_MAX)));
+        assert_eq!(wider_zoom(ZOOM_FOV_MIN, ZOOM_FOV_MAX), None, "already wide");
+        assert_eq!(wider_zoom(0.0, 49.0), None);
+        assert_eq!(wider_zoom(50.0, 20.0), None);
+        assert_eq!(wider_zoom(f32::NAN, 49.0), None);
+        assert_eq!(wider_zoom(20.0, 400.0), None, "not degrees of view");
+        assert_eq!(wider_lens(26.0, 68.06), Some((LENS_MIN_MM, LENS_MAX_MM)));
+        assert_eq!(wider_lens(LENS_MIN_MM, LENS_MAX_MM), None);
+        assert_eq!(wider_lens(-1.0, 68.0), None);
+        assert_eq!(wider_lens(f32::from_bits(0x7fc0_0000), 68.0), None);
     }
 
     #[test]
