@@ -199,6 +199,30 @@ const LENS_MIN: u64 = 0x4980;
 const LENS_MAX: u64 = 0x4984;
 const LENS_MIN_MM: f32 = 1.0;
 const LENS_MAX_MM: f32 = 10_000.0;
+/// The zoom itself (found from test 2: writing the director's `+0x3d8` /
+/// `+0x3dc` changed nothing). The script sends a zoom position `t` in 0..1
+/// (settings float 4, director `+0x3a0`, 1 as photo mode starts, steps of
+/// 0.01 to 0.04 per tick: a share of the range, not a fixed angle).
+/// `0x425c8c0` (lens = `rcx`, settings = `rdx`, called once, from
+/// `0x425c8b3` in `0x425c880`) makes it a field of view
+/// `[[lens+0x48]+0x80] + t * ([lens+0x430] - that)` (20° to the gameplay
+/// view's 51.12°), then a focal length `12 / tan(fov / 2)` (at most 9999)
+/// into `[lens+0x1c8]`, which the free camera's lens takes. The call goes to
+/// [`zoom_lens`], which calls it and then writes [`zoom_focal`]`(t)` there.
+const ZOOM_CALL_SITE: usize = 0x0425_c8b3;
+const ZOOM_CALL: [u8; 5] = [0xe8, 0x08, 0x00, 0x00, 0x00];
+const ZOOM_LENS: usize = 0x0425_c8c0;
+const ZOOM_FOCAL_OUT: u64 = 0x1c8;
+const ZOOM_WIDE_FIELD: u64 = 0x430;
+const ZOOM_META: u64 = 0x48;
+const ZOOM_NARROW_FIELD: u64 = 0x80;
+/// The settings float that holds `t`.
+const ZOOM_T: usize = 4;
+/// The view at `t` = 1, where photo mode starts (degrees), and at `t` = 0.
+const ZOOM_WIDEST: f32 = ZOOM_FOV_MAX;
+const ZOOM_NARROWEST: f32 = ZOOM_FOV_MIN;
+static ZOOM_LINES: AtomicUsize = AtomicUsize::new(16);
+
 /// Lines left for logging the title's own values of those limits, logged
 /// whenever it set them again (they differ from ours).
 static TITLE_LIMIT_LINES: AtomicUsize = AtomicUsize::new(32);
@@ -314,6 +338,15 @@ unsafe fn install_free_camera(base: usize, size: usize) {
         Ok(()) => tracing::info!(min = FOV_MIN, max = FOV_MAX, "photo mode: the free camera's field of view is no longer kept within 1-130°"),
         Err(e) => tracing::warn!(error = %e, "photo mode: the free camera's field of view kept within 1-130°"),
     }
+    // SAFETY: the caller's promise; refused unless the call is there.
+    match unsafe { larp_loader::call_site(base + ZOOM_CALL_SITE, &ZOOM_CALL, zoom_lens as *const () as usize) } {
+        Ok(()) => tracing::info!(
+            narrowest = ZOOM_NARROWEST,
+            widest = ZOOM_WIDEST,
+            "photo mode: the zoom goes from the narrowest to the widest view (degrees), the same ratio per step"
+        ),
+        Err(e) => tracing::warn!(error = %e, "photo mode: zoom not hooked, kept within the title's 20° to the gameplay view"),
+    }
     // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
     match unsafe { callhook::redirect_call(base + DIRECTOR_CALL_SITE, base + DIRECTOR_UPDATE, director_updating) } {
         Ok(()) => tracing::info!(
@@ -418,6 +451,63 @@ unsafe extern "C" fn free_fov(focal: f32) -> f32 {
     fov_for(focal)
 }
 
+/// The focal length (mm) for a field of view (degrees), as `0x425c8c0`.
+fn focal_for(fov: f32) -> f32 {
+    HALF_FRAME_MM / (fov / TWO_RAD_DEG).tan()
+}
+
+/// The focal length (mm) for the script's zoom position `t` (0..1, kept
+/// within): from [`ZOOM_NARROWEST`] at 0 to [`ZOOM_WIDEST`] at 1, by the same
+/// ratio for each step of `t` (8% per 0.01), so every step zooms alike.
+pub(crate) fn zoom_focal(t: f32) -> f32 {
+    let t = if t.is_nan() { 1.0 } else { t.clamp(0.0, 1.0) };
+    let (wide, narrow) = (focal_for(ZOOM_WIDEST), focal_for(ZOOM_NARROWEST));
+    wide * (narrow / wide).powf(1.0 - t)
+}
+
+/// Stands in for `0x425c8c0` at its one call: calls it, then, while photo
+/// mode is on, writes the focal length for the zoom position over its own.
+unsafe extern "C" fn zoom_lens(lens: u64, settings: *const f32) {
+    type ZoomLens = unsafe extern "C" fn(u64, *const f32);
+    let base = BASE.load(Ordering::Acquire);
+    // SAFETY: the title's function this call went to, with its arguments.
+    unsafe {
+        let original: ZoomLens = std::mem::transmute(base + ZOOM_LENS);
+        original(lens, settings);
+    }
+    if !photo_on(base) || !ptr_ok(lens) || !ptr_ok(settings as u64) {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the lens `0x425c8c0` just wrote to, its settings (eight
+        // floats) and its metadata, checked.
+        unsafe {
+            let t = settings.add(ZOOM_T).read();
+            if !t.is_finite() {
+                return;
+            }
+            let focal = zoom_focal(t);
+            let out = (lens + ZOOM_FOCAL_OUT) as *mut f32;
+            let was = out.read();
+            if (was - focal).abs() > 1.0e-3 * focal && ZOOM_LINES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+                let meta = ((lens + ZOOM_META) as *const u64).read();
+                let narrow = if ptr_ok(meta) { ((meta + ZOOM_NARROW_FIELD) as *const f32).read() } else { f32::NAN };
+                let wide = ((lens + ZOOM_WIDE_FIELD) as *const f32).read();
+                tracing::info!(
+                    t,
+                    title_narrow = narrow,
+                    title_wide = wide,
+                    title_focal = was,
+                    focal,
+                    fov = fov_for(focal),
+                    "photo mode: zoom (the title's limits and focal length, ours)"
+                );
+            }
+            out.write(focal);
+        }
+    });
+}
+
 /// A field that holds a limit, not garbage: finite, above 0 and below 1e6.
 /// Only such fields are overwritten.
 pub(crate) fn sane(v: f32) -> bool {
@@ -505,7 +595,7 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
                 crate::photowatch::fields(
                     "free camera",
                     camera,
-                    &[(0x20, 0x80), (0x4960, 0x4990), (0x59a0, 0x59b0), (0x6d00, 0x6d08), (0x6f08, 0x6f78)],
+                    &[(0x20, 0x80), (0x4960, 0x4990), (0x5788, 0x5798), (0x59a0, 0x59b0), (0x6d00, 0x6d08), (0x6f08, 0x6f78)],
                 );
             }
             if FREE_META_SEEN.swap(meta as usize, Ordering::Relaxed) != meta as usize {
@@ -801,6 +891,20 @@ mod tests {
         assert_eq!(fov_for(0.0), 45.0);
         assert_eq!(fov_for(f32::NAN), 45.0);
         assert_eq!(fov_for(-5.0), FOV_MIN);
+    }
+
+    #[test]
+    fn zoom_spans_the_range_by_equal_steps() {
+        use super::{ZOOM_NARROWEST, ZOOM_WIDEST, fov_for, zoom_focal};
+        assert!((fov_for(zoom_focal(1.0)) - ZOOM_WIDEST).abs() < 0.01);
+        assert!((fov_for(zoom_focal(0.0)) - ZOOM_NARROWEST).abs() < 0.001);
+        assert_eq!(zoom_focal(2.0), zoom_focal(1.0));
+        assert_eq!(zoom_focal(-1.0), zoom_focal(0.0));
+        assert_eq!(zoom_focal(f32::NAN), zoom_focal(1.0));
+        let ratio = |t: f32| zoom_focal(t - 0.01) / zoom_focal(t);
+        assert!((ratio(0.5) - ratio(0.99)).abs() < 1.0e-3, "each step zooms alike");
+        assert!(ratio(0.5) < 1.1, "8% a step");
+        assert!(zoom_focal(0.0) < 9999.0, "within the title's 9999 mm");
     }
 
     #[test]
