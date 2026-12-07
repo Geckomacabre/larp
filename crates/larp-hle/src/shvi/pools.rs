@@ -22,8 +22,9 @@
 //!   entity left without a reference is a null one in the list.
 //!
 //! larp has no structured exception handling (a fault is a crash): every read is checked first, the
-//! pool's header and its info and item ranges committed and readable, an item's first qword (its
-//! vtable) inside the image before the maker is given it.
+//! pool's header and info committed and readable, and an item's first qword readable and (its vtable)
+//! inside the image before the maker is given it. The first listing of each pool is logged (live
+//! against the header's count, nulls, the reference pool), and a pool that does not read as one, why.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
@@ -118,6 +119,7 @@ static MAKER: AtomicUsize = AtomicUsize::new(0);
 /// Logs: the first walk of each kind, new references made (a few), the reserve reached (once).
 static FIRST: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 static MADE_SAID: AtomicU32 = AtomicU32::new(0);
+static REFUSED_SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 static FULL_SAID: AtomicBool = AtomicBool::new(false);
 
 /// The global a site names (its rva), when its bytes are this build's.
@@ -180,6 +182,22 @@ pub(super) unsafe fn install(base: usize, size: usize) {
 // ---------------------------------------------------------------------------------------------
 // Reads, checked
 
+/// The committed, readable region `[start, end)` that holds `at`, if any.
+fn region(at: usize) -> Option<(usize, usize)> {
+    // SAFETY: plain query of a zeroed structure.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if at == 0 || unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)) } == 0 {
+        return None;
+    }
+    let ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if m.State != MEM_COMMIT || m.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || m.Protect & ok == 0 {
+        return None;
+    }
+    let (start, end) = (m.BaseAddress as usize, (m.BaseAddress as usize).saturating_add(m.RegionSize));
+    (start <= at && at < end).then_some((start, end))
+}
+
 /// Whether `[at, at + len)` is committed and readable (every region it spans).
 fn readable(at: usize, len: usize) -> bool {
     if at == 0 || len == 0 {
@@ -188,20 +206,7 @@ fn readable(at: usize, len: usize) -> bool {
     let Some(end) = at.checked_add(len) else { return false };
     let mut p = at;
     while p < end {
-        // SAFETY: plain query of a zeroed structure.
-        let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-        // SAFETY: as above.
-        if unsafe { VirtualQuery(p as _, &mut m, std::mem::size_of_val(&m)) } == 0 {
-            return false;
-        }
-        let ok = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
-        if m.State != MEM_COMMIT || m.Protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || m.Protect & ok == 0 {
-            return false;
-        }
-        let next = (m.BaseAddress as usize).saturating_add(m.RegionSize);
-        if next <= p {
-            return false;
-        }
+        let Some((_, next)) = region(p) else { return false };
         p = next;
     }
     true
@@ -228,10 +233,11 @@ struct Header {
     required: u32,
 }
 
-/// The pool at `p`, when its header, info and items read as a pool's (`ok(at, len)`: readable).
-fn header(p: usize, ok: &dyn Fn(usize, usize) -> bool) -> Option<Header> {
+/// The pool at `p`, when its header and info read as a pool's (`ok(at, len)`: readable); else what
+/// did not. Items are checked one by one as they are listed (a pool's items may be committed as used).
+fn header(p: usize, ok: &dyn Fn(usize, usize) -> bool) -> Result<Header, String> {
     if !ok(p, P_SIZE) {
-        return None;
+        return Err(format!("header at {p:#x} unreadable"));
     }
     let h = Header {
         items: rd64(p + P_ITEMS) as usize,
@@ -242,13 +248,22 @@ fn header(p: usize, ok: &dyn Fn(usize, usize) -> bool) -> Option<Header> {
         required: rd32(p + P_REQUIRED),
     };
     let cap = h.capacity as usize;
-    let sane = h.items != 0
-        && h.info != 0
-        && (1..=0x10_0000).contains(&h.stride)
-        && h.capacity < NO_INDEX
-        && h.live <= h.capacity
-        && (cap == 0 || (ok(h.info, 4 * cap) && ok(h.items, h.stride * cap)));
-    sane.then_some(h)
+    let why = if h.items == 0 {
+        "no items"
+    } else if h.info == 0 {
+        "no info"
+    } else if !(1..=0x10_0000).contains(&h.stride) {
+        "stride out of range"
+    } else if h.capacity >= NO_INDEX {
+        "capacity past the index range"
+    } else if h.live > h.capacity {
+        "more live than capacity"
+    } else if cap != 0 && !ok(h.info, 4 * cap) {
+        "info unreadable"
+    } else {
+        return Ok(h);
+    };
+    Err(format!("{why}: {h:x?}"))
 }
 
 /// The engine's walk: the live items' addresses (up to `max` of them, those whose first qword passes
@@ -309,25 +324,31 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
     if p == 0 {
         return Walk::Live(0);
     }
-    let Some(h) = header(p, &readable) else { return Walk::NotReady };
+    let h = match header(p, &readable) {
+        Ok(h) => h,
+        Err(why) => {
+            if !REFUSED_SAID[kind as usize].swap(true, Ordering::Relaxed) {
+                tracing::warn!(kind, pool = format_args!("{p:#x}"), why = %why, "shvi: world_get_all: the pool does not read as one (not ready)");
+            }
+            return Walk::NotReady;
+        }
+    };
     let (lo, hi) = (BASE.load(Ordering::Relaxed), BASE.load(Ordering::Relaxed) + SIZE.load(Ordering::Relaxed));
+    // The item's first qword readable (the last region found kept: items share a few), then a vtable
+    // in the image.
+    let known = std::cell::Cell::new((0usize, 0usize));
     let in_image = |item: usize| {
+        let (start, end) = known.get();
+        if !(start <= item && item + 8 <= end) {
+            match region(item) {
+                Some(r) if item + 8 <= r.1 => known.set(r),
+                _ => return false,
+            }
+        }
         let vt = rd64(item) as usize;
         (lo..hi).contains(&vt)
     };
     let (items, live) = live_items(&h, out.len(), &in_image);
-    if !FIRST[kind as usize].swap(true, Ordering::Relaxed) {
-        let refs = ref_pool();
-        tracing::info!(
-            kind,
-            live,
-            header_live = h.live,
-            capacity = h.capacity,
-            listed = items.len(),
-            reference_pool = ?refs,
-            "shvi: world_get_all: first walk of this pool"
-        );
-    }
     // SAFETY: this build's maker (bytes checked at install), as every script command calls it.
     let make: extern "system" fn(usize, *mut u64, i32) = unsafe { std::mem::transmute(maker) };
     let (mut made, mut left) = (0usize, 0usize);
@@ -354,6 +375,22 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
     // Slots past the listed items (an item that failed the vtable check) stay null.
     for slot in slots.take(live.saturating_sub(items.len())) {
         *slot = [0, 0];
+    }
+    // The first walk that lists, what it found: the evidence the walk reads the pool right.
+    if !out.is_empty() && !FIRST[kind as usize].swap(true, Ordering::Relaxed) {
+        let null = out.iter().take(live).filter(|r| **r == [0, 0]).count();
+        tracing::info!(
+            kind,
+            live,
+            header_live = h.live,
+            capacity = h.capacity,
+            asked = out.len(),
+            listed = items.len(),
+            null,
+            made,
+            reference_pool = ?ref_pool(),
+            "shvi: world_get_all: first listing of this pool"
+        );
     }
     if made > 0 && MADE_SAID.fetch_add(1, Ordering::Relaxed) < 6 {
         tracing::info!(kind, live, made, reference_pool = ?ref_pool(), "shvi: world_get_all made new script references");
@@ -421,20 +458,20 @@ mod tests {
         let all = |_: usize, _: usize| true;
         let f = fake(4, 16, &[0]);
         let p = f.header.as_ptr() as usize;
-        assert!(header(p, &|_, _| false).is_none(), "unreadable");
-        assert!(header(p, &|at, _| at == p).is_none(), "the info and items unreadable");
+        assert!(header(p, &|_, _| false).is_err(), "unreadable");
+        assert!(header(p, &|at, _| at == p).unwrap_err().starts_with("info unreadable"), "the info unreadable");
         let mut g = fake(4, 16, &[0]);
         g.header[5] = 0;
-        assert!(header(g.header.as_ptr() as usize, &all).is_none(), "no info");
+        assert!(header(g.header.as_ptr() as usize, &all).unwrap_err().starts_with("no info"), "no info");
         let mut g = fake(4, 16, &[0]);
         g.header[1] = 16 | (u64::from(NO_INDEX) << 32);
-        assert!(header(g.header.as_ptr() as usize, &all).is_none(), "capacity past the index range");
+        assert!(header(g.header.as_ptr() as usize, &all).is_err(), "capacity past the index range");
         let mut g = fake(4, 16, &[0]);
         g.header[2] = 5;
-        assert!(header(g.header.as_ptr() as usize, &all).is_none(), "more live than capacity");
+        assert!(header(g.header.as_ptr() as usize, &all).is_err(), "more live than capacity");
         let mut g = fake(4, 16, &[0]);
         g.header[1] = 4u64 << 32;
-        assert!(header(g.header.as_ptr() as usize, &all).is_none(), "stride 0");
+        assert!(header(g.header.as_ptr() as usize, &all).unwrap_err().starts_with("stride"), "stride 0");
         let e = fake(0, 16, &[]);
         let h = header(e.header.as_ptr() as usize, &all).expect("an empty pool is a pool");
         assert_eq!(live_items(&h, 4, &|_| true), (vec![], 0));
