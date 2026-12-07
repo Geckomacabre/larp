@@ -196,7 +196,7 @@
     "setting.directional_shadow_quality.label": "Calidad de sombras del sol",
     "setting.exposure.about": "Ajuste de brillo en directo en EV de la imagen final (-2,0 a +2,0 EV). Funciona al momento sin reiniciar.",
     "setting.exposure.label": "Exposición (EV)",
-    "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F7 también la activa. Solo build 1.0.2.1.",
+    "setting.first_person.about": "La vista desde los ojos del personaje, a pie y conduciendo (el título la tiene, pero ningún control la alcanza). F6 también la activa. Solo build 1.0.2.1.",
     "setting.first_person.label": "Vista en primera persona",
     "setting.frame_generation.about": "Imágenes generadas entre los fotogramas del juego: una, dos o tres por cada uno (2x a 4x; FSR genera una). Necesita escalado DLSS o FSR.",
     "setting.frame_generation.label": "Generación de fotogramas",
