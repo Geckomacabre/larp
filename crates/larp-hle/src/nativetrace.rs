@@ -66,6 +66,73 @@ const WATCHED: [(u32, &str); 7] = [
     (0x03c0_c810, "photo list status"),
     (0x03c0_92f0, "local photo count"),
 ];
+/// The stat natives (title build 1.0.2.1 handlers): every call is written with the stat id the
+/// first argument points at and the value, so what a game event changes (a rampage, a mission)
+/// can be read off the file. `LARP_NATIVE_TRACE_STATS=1` writes only these lines.
+const STATS: [(u32, &str, bool); 6] = [
+    (0x0446_40b0, "STAT_ID_SET_INT", false),
+    (0x0446_3ef0, "STAT_ID_INCREMENT_INT", false),
+    (0x0446_4000, "STAT_ID_SET_FLOAT", true),
+    (0x0446_3ea0, "STAT_ID_INCREMENT_FLOAT", true),
+    (0x0446_3fa0, "STAT_ID_SET_BOOL", false),
+    (0x04bf_8600, "SET_ATTRIBUTE_BASE_RANK", false),
+];
+/// The least time between two lines of one stat site with the same stat and value.
+const STATS_EVERY_MS: u64 = 250;
+
+fn stats_only() -> bool {
+    static ONLY: OnceLock<bool> = OnceLock::new();
+    *ONLY.get_or_init(|| std::env::var_os("LARP_NATIVE_TRACE_STATS").is_some_and(|v| v == "1"))
+}
+
+thread_local! {
+    /// Stat lines written: `(site, stat id words, value)` -> when.
+    static STAT_SEEN: RefCell<HashMap<(u64, [u64; 4], u64), u64>> = RefCell::new(HashMap::new());
+}
+
+/// Writes a stat native's call: the stat id (four words at the first argument), the value.
+fn record_stat(frame: usize, name: u32, offset: u32, rva: u32, what: &str, float: bool) {
+    let count = read::<u32>(frame + FRAME_ARG_COUNT).min(6) as usize;
+    let args_at = read::<usize>(frame + FRAME_ARGS);
+    if count == 0 || !ptr_ok(args_at) {
+        return;
+    }
+    let arg = |i: usize| if i < count { read::<u64>(args_at + 8 * i) } else { 0 };
+    let id_at = arg(0) as usize;
+    let mut id = [0u64; 4];
+    if ptr_ok(id_at) {
+        for (i, w) in id.iter_mut().enumerate() {
+            *w = read::<u64>(id_at + 8 * i);
+        }
+    }
+    let value = arg(1);
+    let now = elapsed_ms();
+    let site = u64::from(name) << 32 | u64::from(offset);
+    let write = STAT_SEEN.with(|seen| {
+        let mut seen = seen.borrow_mut();
+        let last = seen.entry((site, id, value)).or_insert(0);
+        let due = *last == 0 || now.saturating_sub(*last) >= STATS_EVERY_MS;
+        if due {
+            *last = now.max(1);
+        }
+        due
+    });
+    if !write {
+        return;
+    }
+    let shown = if float { format!("{}", f32::from_bits(value as u32)) } else { format!("{}", value as u32 as i32) };
+    line(format_args!(
+        "{} | stat | {name:08x}+{offset:#x} | {rva:#x} {what} | id {:#018x} {:#018x} {:#018x} {:#018x} | value {shown} ({value:#x}) | args {:#x} {:#x}",
+        clock(),
+        id[0],
+        id[1],
+        id[2],
+        id[3],
+        arg(2),
+        arg(3),
+    ));
+}
+
 /// The least time between two lines of one watched site with the same result.
 const WATCHED_EVERY_MS: u64 = 500;
 /// Results a site is written with, at most (a site that answers with a
@@ -227,6 +294,12 @@ fn record(frame: usize, handler: usize, offset: u32) {
     let results = read::<u32>(frame + FRAME_RESULT_COUNT);
     let result_at = read::<usize>(frame + FRAME_RESULT);
     let result = if results != 0 && ptr_ok(result_at) { read::<u64>(result_at) } else { 0 };
+    if let Some(&(_, what, float)) = STATS.iter().find(|s| s.0 == rva) {
+        record_stat(frame, name, offset, rva, what, float);
+    }
+    if stats_only() {
+        return;
+    }
     let watched = WATCHED.iter().find(|w| w.0 == rva).map(|w| w.1);
     let now = elapsed_ms();
 
