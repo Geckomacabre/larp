@@ -10,7 +10,9 @@
 //! `+0xae0` and `+0xb80`), just before the clamps. The second call is hooked
 //! here: once it returns, while photo mode is on (the state at
 //! `[0xa02d000]` is 2), the heading limits become a full turn and the pitch
-//! limits as much as keeps the view between ±83° from level.
+//! limits as much as keeps the view between ±89° from level (not 90: the
+//! limits are worked out from `asin` of the forward row, which cannot say
+//! which way the camera faces past straight up or down).
 //!
 //! The free photo camera (class `0x12fb39d9`, vtable `0x63d96d0`) stops
 //! at walls: its update (`0x3222d50`) sweeps from its last good place to
@@ -18,11 +20,19 @@
 //! stays short of a hit. That sweep is made to hit nothing. It also goes
 //! no further than 10 m from the player; its metadata (`+0x6f00`) holds
 //! 10 at `0x21c`, `0x238` and `0x2cc`, and as it updates those become
-//! 1000 m (the fields that are 10 are logged once). That alone did not
+//! `FREE_RANGE` (the fields that are 10 are logged once). That alone did not
 //! lift it: the place it wants (`+0x3b50`) still stopped exactly 10 m from
 //! the point it turns around (`+0x35b0`) while the collision helper
 //! measured more asked for (`+0x6d04`). So before its update reads that
-//! place, a place the cap pulled in is moved back out to the distance asked.
+//! place, a place the cap pulled in is moved back out to the distance asked
+//! (in the 32 m sectors places are kept in, so across sectors too).
+//!
+//! Its lens: the update turns the focal length (`+0x4970`, mm) into a
+//! vertical field of view (`0xfbcf70`: `2 atan(12 / f)`, then kept within
+//! 1° and 130°) and checks that range again before using it. Here that one
+//! call goes to [`free_fov`] (0.1° to 175°: past 180° there is no picture)
+//! and the check is gone. What range the menu gives the focal length is not
+//! known yet (`LARP_PHOTO_WATCH=1` logs it).
 //!
 //! Undressed, photo mode gave only the fixed camera ("currently
 //! unavailable"): the director that builds the photo camera decides each
@@ -72,8 +82,10 @@ const PITCH: u64 = 0xc64;
 const PHOTO_STATE: usize = 0x0a02_d000;
 const PHOTO_ON: u32 = 2;
 
-/// How far the view may tilt from level, either way (83°).
-const MAX_TILT: f32 = 1.45;
+/// How far the view may tilt from level, either way: 89°, just short of
+/// straight up or down, where [`pitch_limits`]' `asin` of the forward row
+/// stops telling which way the camera faces (and heading is undefined).
+const MAX_TILT: f32 = 1.553_343;
 
 /// `BEGIN_TAKE_HIGH_QUALITY_PHOTO`'s handler (`0x3c05cc0`) calls the take here.
 const TAKE_CALL_SITE: usize = 0x03c0_5cde;
@@ -121,9 +133,38 @@ const FREE_ALWAYS_OR: [u8; 3] = [0x80, 0xca, 0x04];
 /// player; each is made `FREE_RANGE` where it is still 10.
 const FREE_RANGE_FIELDS: [u64; 3] = [0x21c, 0x238, 0x2cc];
 const FREE_RANGE_WAS: f32 = 10.0;
-const FREE_RANGE: f32 = 1000.0;
+/// 50 km: further than the map is wide; places are kept as 32 m sectors
+/// (16 bit) and a local offset, good to about 1000 km.
+const FREE_RANGE: f32 = 50_000.0;
 /// The metadata already seen (logged once).
 static FREE_META_SEEN: AtomicUsize = AtomicUsize::new(0);
+
+/// The free camera update's lens: `vmovss xmm0, [rsi + 0x4970]; call
+/// 0xfbcf70` (focal length to field of view, kept within [1°, 130°]), then
+/// `vucomiss xmm0, 1.0; jb 0x3223659` and `vucomiss 130, xmm0; jb
+/// 0x3223659` (the same range again). The call goes to [`free_fov`], the
+/// two jumps become no-ops.
+const FREE_FOV_CALL_SITE: usize = 0x0322_3153;
+const FREE_FOV_CALL: [u8; 5] = [0xe8, 0x18, 0x9e, 0xd9, 0xfd];
+const FREE_FOV_BELOW: usize = 0x0322_3160;
+const FREE_FOV_BELOW_BYTES: [u8; 6] = [0x0f, 0x82, 0xf3, 0x04, 0x00, 0x00];
+const FREE_FOV_ABOVE: usize = 0x0322_3172;
+const FREE_FOV_ABOVE_BYTES: [u8; 6] = [0x0f, 0x82, 0xe1, 0x04, 0x00, 0x00];
+const NOP6: [u8; 6] = [0x66, 0x0f, 0x1f, 0x44, 0x00, 0x00];
+/// The field of view kept within these (degrees): above 0 and short of 180,
+/// where the projection has no picture left.
+const FOV_MIN: f32 = 0.1;
+const FOV_MAX: f32 = 175.0;
+/// The lenses' half frame height (mm) and two radians in degrees, as `0xfbcf70`.
+const HALF_FRAME_MM: f32 = 12.0;
+const TWO_RAD_DEG: f32 = 114.591_56;
+/// What `0xfbcf70` gives for no focal length.
+const FOV_NO_LENS: f32 = 45.0;
+
+/// The director's update (`call 0x3223910` in `0xbe0780`, `rcx` = the
+/// director): hooked only for `LARP_PHOTO_WATCH=1`, to watch its fields.
+const DIRECTOR_CALL_SITE: usize = 0x00be_078a;
+const DIRECTOR_UPDATE: usize = 0x0322_3910;
 
 /// Where photos go.
 static PHOTO_FOLDER: OnceLock<PathBuf> = OnceLock::new();
@@ -181,7 +222,7 @@ pub unsafe fn install(base: usize, size: usize) {
 /// # Safety
 /// As [`install`].
 unsafe fn install_free_camera(base: usize, size: usize) {
-    if FREE_SWEEP_SITE.max(FREE_UPDATE_CALL_SITE).max(FREE_ALLOWED_OR) + 5 > size || FREE_VTABLE >= size {
+    if FREE_SWEEP_SITE.max(FREE_UPDATE_CALL_SITE).max(FREE_ALLOWED_OR).max(FREE_FOV_ABOVE) + 6 > size || FREE_VTABLE >= size {
         tracing::warn!("photo mode: not this title build (image too small): free camera kept");
         return;
     }
@@ -202,6 +243,27 @@ unsafe fn install_free_camera(base: usize, size: usize) {
     match always {
         Ok(()) => tracing::info!("photo mode: the free camera is always allowed (undressed too)"),
         Err(e) => tracing::warn!(error = %e, "photo mode: the free camera is still refused at times"),
+    }
+    // SAFETY: the caller's promise; each refuses unless its bytes are there.
+    // The call first: without it the checks would let 0xfbcf70's range through anyway.
+    let lens = match unsafe { larp_loader::call_site(base + FREE_FOV_CALL_SITE, &FREE_FOV_CALL, free_fov as *const () as usize) } {
+        Ok(()) => unsafe {
+            callhook::patch_bytes(base + FREE_FOV_BELOW, &FREE_FOV_BELOW_BYTES, &NOP6)
+                .and_then(|()| callhook::patch_bytes(base + FREE_FOV_ABOVE, &FREE_FOV_ABOVE_BYTES, &NOP6))
+                .map_err(|e| e.to_string())
+        },
+        Err(e) => Err(e.to_string()),
+    };
+    match lens {
+        Ok(()) => tracing::info!(min = FOV_MIN, max = FOV_MAX, "photo mode: the free camera's field of view is no longer kept within 1-130°"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: the free camera's field of view kept within 1-130°"),
+    }
+    if crate::photowatch::wanted() {
+        // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
+        match unsafe { callhook::redirect_call(base + DIRECTOR_CALL_SITE, base + DIRECTOR_UPDATE, director_updating) } {
+            Ok(()) => tracing::info!("photo watch: the photo camera director's fields are watched"),
+            Err(e) => tracing::warn!(error = %e, "photo watch: director update not hooked"),
+        }
     }
     // SAFETY: the caller's promise; `redirect_call` checks the 5 bytes are that call.
     match unsafe { callhook::redirect_call(base + FREE_UPDATE_CALL_SITE, base + FREE_UPDATE_CALL, free_camera_updating) } {
@@ -236,8 +298,32 @@ pub(crate) fn uncapped(wanted: [f32; 3], pivot: [f32; 3], dir: [f32; 3], asked: 
     Some([pivot[0] - dir[0] * asked, pivot[1] - dir[1] * asked, pivot[2] - dir[2] * asked])
 }
 
+/// The size of the sectors places are kept in (x and y; z is not).
+const SECTOR_M: f32 = 32.0;
+
+/// `local` (x, y, z within the sector) and the sector words (x, y) of a
+/// place, given relative to the sector `(rx, ry)`.
+pub(crate) fn relative(local: [f32; 3], sector: [i16; 2], to: [i16; 2]) -> [f32; 3] {
+    [
+        local[0] + f32::from(sector[0].wrapping_sub(to[0])) * SECTOR_M,
+        local[1] + f32::from(sector[1].wrapping_sub(to[1])) * SECTOR_M,
+        local[2],
+    ]
+}
+
+/// A place relative to the sector `from` kept as the title keeps it (see
+/// `0x3222e97`): whole sectors (towards zero) moved into the sector words.
+/// `None` if the sector would not fit.
+pub(crate) fn resectored(at: [f32; 3], from: [i16; 2]) -> Option<([f32; 3], [i16; 2])> {
+    let sx = (at[0] / SECTOR_M).trunc();
+    let sy = (at[1] / SECTOR_M).trunc();
+    let nx = i16::try_from(i32::from(from[0]).checked_add(sx as i32)?).ok()?;
+    let ny = i16::try_from(i32::from(from[1]).checked_add(sy as i32)?).ok()?;
+    Some(([at[0] - sx * SECTOR_M, at[1] - sy * SECTOR_M, at[2]], [nx, ny]))
+}
+
 /// The free camera's wanted place, moved out to where it asked to be when
-/// the 10 m cap pulled it in (same sector only).
+/// the 10 m cap pulled it in.
 ///
 /// # Safety
 /// `camera` is the free camera, before its update reads `+0x3b50`.
@@ -245,15 +331,49 @@ unsafe fn past_the_cap(camera: u64) {
     // SAFETY: the caller's promise; fields of the camera.
     unsafe {
         let v3 = |off: u64| ((camera + off) as *const [f32; 3]).read();
-        let sector = |off: u64| ((camera + off + 12) as *const u32).read();
-        if sector(FREE_WANTED) != sector(FREE_PIVOT) {
-            return;
-        }
+        let sector = |off: u64| ((camera + off + 12) as *const [i16; 2]).read();
+        let pivot_sector = sector(FREE_PIVOT);
+        let wanted = relative(v3(FREE_WANTED), sector(FREE_WANTED), pivot_sector);
         let asked = ((camera + FREE_ASKED) as *const f32).read();
-        if let Some(to) = uncapped(v3(FREE_WANTED), v3(FREE_PIVOT), v3(FREE_DIR), asked) {
-            ((camera + FREE_WANTED) as *mut [f32; 3]).write(to);
+        let Some(to) = uncapped(wanted, v3(FREE_PIVOT), v3(FREE_DIR), asked) else {
+            return;
+        };
+        if let Some((local, words)) = resectored(to, pivot_sector) {
+            ((camera + FREE_WANTED) as *mut [f32; 3]).write(local);
+            ((camera + FREE_WANTED + 12) as *mut [i16; 2]).write(words);
         }
     }
+}
+
+/// The free camera's field of view (degrees) for a focal length (mm), as
+/// `0xfbcf70` works it out but kept only within `[FOV_MIN, FOV_MAX]`.
+pub(crate) fn fov_for(focal: f32) -> f32 {
+    if focal.is_nan() || focal.abs() <= 1e-6 {
+        return FOV_NO_LENS;
+    }
+    let fov = (HALF_FRAME_MM / focal).atan() * TWO_RAD_DEG;
+    if fov.is_nan() { FOV_NO_LENS } else { fov.clamp(FOV_MIN, FOV_MAX) }
+}
+
+/// Stands in for `0xfbcf70` at the free camera's one call (`xmm0` in and out).
+unsafe extern "C" fn free_fov(focal: f32) -> f32 {
+    fov_for(focal)
+}
+
+/// Before the photo camera director's update: its fields watched (`LARP_PHOTO_WATCH=1`).
+unsafe extern "C" fn director_updating(regs: *mut Regs) {
+    // SAFETY: `callhook`'s saved volatile registers.
+    let director = unsafe { (*regs).rcx };
+    if !ptr_ok(director) {
+        return;
+    }
+    let _ = std::panic::catch_unwind(|| {
+        // SAFETY: the director being updated; its fields up to `+0x440`, which its update uses.
+        unsafe {
+            crate::photowatch::dump_once("director", director, 0x440);
+            crate::photowatch::fields("director", director, &[(0x380, 0x440)]);
+        }
+    });
 }
 
 /// As the free camera updates: its metadata's 10 m fields become
@@ -281,6 +401,14 @@ unsafe extern "C" fn free_camera_updating(regs: *mut Regs) {
                 return;
             }
             let f = |off: u64| (meta + off) as *mut f32;
+            if crate::photowatch::wanted() {
+                crate::photowatch::dump_once("free camera metadata", meta, 0x440);
+                crate::photowatch::fields(
+                    "free camera",
+                    camera,
+                    &[(0x20, 0x80), (0x4960, 0x4980), (0x59a0, 0x59b0), (0x6d00, 0x6d08), (0x6f08, 0x6f78)],
+                );
+            }
             if FREE_META_SEEN.swap(meta as usize, Ordering::Relaxed) != meta as usize {
                 let tens: Vec<String> = (0..0x430u64)
                     .step_by(4)
@@ -427,7 +555,7 @@ unsafe fn install_look(base: usize, size: usize) {
     match unsafe { callhook::redirect_call(base + LIMITS_CALL_SITE, base + LIMITS_UPDATE, limits_updating) } {
         Ok(()) => {
             println!("mods           photo mode look limits widened (LARP_PHOTO_UNLOCKED)");
-            tracing::info!("photo mode: look limits widened, a full turn and ±83° (LARP_PHOTO_UNLOCKED=1)");
+            tracing::info!("photo mode: look limits widened, a full turn and ±89° (LARP_PHOTO_UNLOCKED=1)");
         }
         Err(e) => tracing::warn!(error = %e, "photo mode: limit update not hooked, look limits kept"),
     }
@@ -472,6 +600,10 @@ unsafe extern "C" fn limits_updated(_rax: u64, slot: *mut u64) {
             f(HEADING_MAX).write(std::f32::consts::PI);
             f(PITCH_MIN).write(lo);
             f(PITCH_MAX).write(hi);
+            if crate::photowatch::wanted() {
+                crate::photowatch::dump_once("fixed camera", camera + 0xc00, 0x80);
+                crate::photowatch::fields("fixed camera", camera, &[(0x20, 0x80), (0xc20, 0xc70)]);
+            }
         }
     });
 }
@@ -518,6 +650,44 @@ mod tests {
         assert_eq!(uncapped(at(5.0), pivot, dir, 7.0), None);
         assert_eq!(uncapped(wanted, pivot, dir, 9.9), None);
         assert_eq!(uncapped(wanted, pivot, dir, f32::NAN), None);
+    }
+
+    #[test]
+    fn sectors_round_trip() {
+        use super::{relative, resectored};
+        // A place 40 m out in x from a pivot near a sector edge: one sector over.
+        let (local, words) = resectored([15.0 + 40.0, -3.0, 2.0], [10, -4]).expect("fits");
+        assert_eq!(words, [11, -4]);
+        assert!((local[0] - 23.0).abs() < 1e-4 && (local[1] + 3.0).abs() < 1e-6);
+        let back = relative(local, words, [10, -4]);
+        assert!((back[0] - 55.0).abs() < 1e-4 && (back[1] + 3.0).abs() < 1e-6 && back[2] == 2.0);
+        // Negative ways go towards zero as the title's `vroundps .., 3` does.
+        assert_eq!(resectored([-70.0, 0.0, 0.0], [0, 0]).expect("fits").1, [-2, 0]);
+        assert_eq!(resectored([0.0, 1.0e7, 0.0], [0, 32000]), None);
+    }
+
+    #[test]
+    fn far_asks_are_kept() {
+        use super::{FREE_RANGE, uncapped};
+        let pivot = [0.0, 0.0, 0.0];
+        let dir = [1.0, 0.0, 0.0];
+        let to = uncapped([-10.0, 0.0, 0.0], pivot, dir, 5000.0).expect("capped");
+        assert!((to[0] + 5000.0).abs() < 1e-2);
+        assert_eq!(uncapped([-10.0, 0.0, 0.0], pivot, dir, FREE_RANGE * 2.0), None);
+    }
+
+    #[test]
+    fn the_lens_as_the_title_but_wider() {
+        use super::{FOV_MAX, FOV_MIN, fov_for};
+        // 0xfbcf70: 2 atan(12 / f) in degrees; 24 mm gives 53.13°.
+        assert!((fov_for(24.0) - 53.130_1).abs() < 1e-2);
+        assert!(fov_for(2000.0) < 1.0, "zoomed past the title's 1°");
+        assert!(fov_for(3.0) > 130.0, "wider than the title's 130°");
+        assert_eq!(fov_for(1.0e9), FOV_MIN);
+        assert!(fov_for(0.01) <= FOV_MAX);
+        assert_eq!(fov_for(0.0), 45.0);
+        assert_eq!(fov_for(f32::NAN), 45.0);
+        assert_eq!(fov_for(-5.0), FOV_MIN);
     }
 
     #[test]
