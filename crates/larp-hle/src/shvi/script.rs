@@ -91,6 +91,15 @@ pub const LOOK_FINALIZE: u32 = 0xFFFF_FF05;
 /// Not an offset: `_APPLY_APPEARANCE_REQUEST_TO_PED_ASYNC` (0xCB938A84ADA7AA53, handler 0x3E829C0), the same
 /// way (13 cells, the native reads 5: ped (2), request, token, task type). After [`LOOK_FINALIZE`].
 pub const LOOK_APPLY: u32 = 0xFFFF_FF06;
+/// Not an offset: the ped outfit native (0x0D705C30D6E46F42, handler 0x3E8F640) the same way (13 cells, the
+/// native reads 5: ped (2), outfit hash, token, task type). Its Task leaves the loaded outfit look at +0x28,
+/// which the plugin applies itself (as native.ysc's func_00E5A3). After [`LOOK_APPLY`]. For VI Menu's Outfits.
+pub const LOOK_OUTFIT: u32 = 0xFFFF_FF07;
+/// Not an offset: `VI_GIVE_ITEM_TO_PED_ASYNC` (0xF6B90B9A3B4F8493, handler 0x4A87F20) the same way (13 cells,
+/// the native reads 10: ped (2), the 48-byte give request (6), token, task type). The program never calls it;
+/// the task type passed is its Task<Look>, as for the appearance natives. After [`LOOK_OUTFIT`]. For VI Menu's
+/// weapons.
+pub const GIVE_WEAPON: u32 = 0xFFFF_FF08;
 /// Not an offset: chiev-vi's player switch (their core's sentinel 0xFFFFFF04): 2 cells, a person's 16-byte
 /// reference; 1 return (1 switched, 2 already the player, 0 refused). See [`become_person`].
 pub const BECOME: u32 = 0xFFFF_FF04;
@@ -126,8 +135,10 @@ const VEHICLE_NATIVE: u32 = 0x4A8_0260;
 pub const LOOK_TASK_TYPE: u32 = 0xF80;
 const LOOK_FINALIZE_NATIVE: u32 = 0x3E8_40E0;
 const LOOK_APPLY_NATIVE: u32 = 0x3E8_29C0;
-/// The built wrappers, one after another: vehicle, look finalize, look apply.
-const BUILT: usize = 3 * 35;
+const LOOK_OUTFIT_NATIVE: u32 = 0x3E8_F640;
+const GIVE_WEAPON_NATIVE: u32 = 0x4A8_7F20;
+/// The built wrappers, one after another: vehicle, look finalize, look apply, look outfit, give weapon.
+const BUILT: usize = 5 * 35;
 const TYPE_STRIDE: usize = 136;
 
 // Script thread: state byte (1 running, 2 returned), root program, current frame, call depth, stack top.
@@ -404,7 +415,8 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         tracing::warn!(code = format_args!("{code:#x}"), size = format_args!("{size:#x}"), "shvi: script call refused: program 0x48391B87 is not as this build has it");
         return Some((UNSUPPORTED, [0; 4], 0));
     }
-    if q.offset == PED || q.offset == VEHICLE || q.offset == LOOK_FINALIZE || q.offset == LOOK_APPLY {
+    let look = q.offset == LOOK_FINALIZE || q.offset == LOOK_APPLY || q.offset == LOOK_OUTFIT || q.offset == GIVE_WEAPON;
+    if q.offset == PED || q.offset == VEHICLE || look {
         // SAFETY: inside the program's code (PED + 35 < its size).
         let donor = unsafe { std::slice::from_raw_parts((code + PED as usize) as *const u8, PED_WRAPPER.len()) };
         if donor != PED_WRAPPER {
@@ -412,13 +424,21 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
             return Some((UNSUPPORTED, [0; 4], 0));
         }
     }
-    let offset = if q.offset == VEHICLE || q.offset == LOOK_FINALIZE || q.offset == LOOK_APPLY {
+    let offset = if q.offset == VEHICLE || look {
         if q.offset != VEHICLE && !task_type_ok(program, LOOK_TASK_TYPE) {
             tracing::warn!("shvi: look wrapper not run: the program's task type 0xF80 is not as expected");
             return Some((UNSUPPORTED, [0; 4], 0));
         }
         match vehicle_offset(program, code) {
-            Some(o) => o + if q.offset == LOOK_FINALIZE { 35 } else if q.offset == LOOK_APPLY { 70 } else { 0 },
+            Some(o) => {
+                o + match q.offset {
+                    LOOK_FINALIZE => 35,
+                    LOOK_APPLY => 70,
+                    LOOK_OUTFIT => 105,
+                    GIVE_WEAPON => 140,
+                    _ => 0,
+                }
+            }
             None => return Some((UNSUPPORTED, [0; 4], 0)),
         }
     } else {
@@ -557,12 +577,14 @@ fn vehicle_wrapper() -> [u8; 35] {
     reaimed(VEHICLE_TASK_TYPE, VEHICLE_NATIVE)
 }
 
-/// The built wrappers placed together: vehicle at +0, look finalize at +35, look apply at +70.
+/// The built wrappers placed together: vehicle at +0, look finalize at +35, look apply at +70, look outfit at +105.
 fn built_wrappers() -> [u8; BUILT] {
     let mut b = [0u8; BUILT];
     b[..35].copy_from_slice(&vehicle_wrapper());
     b[35..70].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_FINALIZE_NATIVE));
-    b[70..].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_APPLY_NATIVE));
+    b[70..105].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_APPLY_NATIVE));
+    b[105..140].copy_from_slice(&reaimed(LOOK_TASK_TYPE, LOOK_OUTFIT_NATIVE));
+    b[140..].copy_from_slice(&reaimed(LOOK_TASK_TYPE, GIVE_WEAPON_NATIVE));
     b
 }
 
@@ -779,8 +801,8 @@ unsafe fn unpin_now(pin: u64) {
 // What plugins call
 
 /// The calls allowed: `(offset, argc, retc)` in program 0x48391B87.
-const ALLOWED: [(u32, u32, u32); 6] =
-    [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1), (LOOK_FINALIZE, 13, 1), (LOOK_APPLY, 13, 1)];
+const ALLOWED: [(u32, u32, u32); 8] =
+    [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1), (LOOK_FINALIZE, 13, 1), (LOOK_APPLY, 13, 1), (LOOK_OUTFIT, 13, 1), (GIVE_WEAPON, 13, 1)];
 
 /// `script_call(program, offset, args, argc, ret, retc, pin)`: runs a script function of the title's
 /// (one of [`ALLOWED`]) on a script thread under heap 2 and waits for it (the calling plugin script
@@ -962,6 +984,9 @@ mod tests {
         assert_eq!(b[..35], vehicle_wrapper());
         assert_eq!((decode(&b[35..], 19), decode(&b[35..], 25)), (0xF80, 0x3E8_40E0));
         assert_eq!((decode(&b[70..], 19), decode(&b[70..], 25)), (0xF80, 0x3E8_29C0));
+        assert_eq!((decode(&b[105..], 19), decode(&b[105..], 25)), (0xF80, 0x3E8_F640));
         assert!(ALLOWED.contains(&(LOOK_FINALIZE, 13, 1)) && ALLOWED.contains(&(LOOK_APPLY, 13, 1)));
+        assert_eq!((decode(&b[140..], 19), decode(&b[140..], 25)), (0xF80, 0x4A8_7F20));
+        assert!(ALLOWED.contains(&(LOOK_OUTFIT, 13, 1)) && ALLOWED.contains(&(GIVE_WEAPON, 13, 1)));
     }
 }
