@@ -129,6 +129,19 @@ const FREE_ALWAYS_TEST: [u8; 3] = [0x85, 0xe4, 0x90];
 const FREE_ALLOWED_OR: usize = 0x0322_3dde;
 const FREE_ALLOWED_OR_BYTES: [u8; 3] = [0x44, 0x08, 0xf2];
 const FREE_ALWAYS_OR: [u8; 3] = [0x80, 0xca, 0x04];
+/// Two more ways the director falls back to the fixed camera or stops:
+/// `call 0x7d35d0` (bit 4 of the flags `0x73d260` keeps at `[0xa02cf1c]`,
+/// set when the lookup of `0x1c46ad2` in the current level's table gives
+/// `0xa6d965b7`; it goes straight into bit 1 of `[director + 0x435]`, the
+/// fixed camera) made `xor eax, eax`; and `jne 0x3223e12` after asking the
+/// global object `[0x98c14e8]` (its second virtual, a yes/no for a hash)
+/// about `0x71b8d27b` (yes: the update stops, the camera choice left as it
+/// was) made a no-op. What either hash names is not known.
+const FIXED_FLAG_CALL: usize = 0x0322_3a67;
+const FIXED_FLAG_CALL_BYTES: [u8; 5] = [0xe8, 0x64, 0xfb, 0x5a, 0xfd];
+const NEVER_FIXED: [u8; 5] = [0x31, 0xc0, 0x90, 0x90, 0x90];
+const DIRECTOR_STOP: usize = 0x0322_3989;
+const DIRECTOR_STOP_BYTES: [u8; 6] = [0x0f, 0x85, 0x83, 0x04, 0x00, 0x00];
 /// The metadata's 10 m fields, one of them how far it may go from the
 /// player; each is made `FREE_RANGE` where it is still 10.
 const FREE_RANGE_FIELDS: [u64; 3] = [0x21c, 0x238, 0x2cc];
@@ -165,6 +178,15 @@ const FOV_NO_LENS: f32 = 45.0;
 /// director): hooked only for `LARP_PHOTO_WATCH=1`, to watch its fields.
 const DIRECTOR_CALL_SITE: usize = 0x00be_078a;
 const DIRECTOR_UPDATE: usize = 0x0322_3910;
+
+/// The most photos the title keeps (`0x199A58B6202B1C44`'s handler
+/// `0x3c0b9e0`: `mov qword [rax], 0x20`); scripts refuse a photo when the
+/// count (`_GET_CURRENT_NUMBER_OF_LOCAL_PHOTOS`) is not below it and show
+/// it as "count / most". Made 9999: photos go to PNG files here and the
+/// title's own store, which the count is of, gets none.
+const PHOTO_MAX_SITE: usize = 0x03c0_ba05;
+const PHOTO_MAX_BYTES: [u8; 7] = [0x48, 0xc7, 0x00, 0x20, 0x00, 0x00, 0x00];
+const PHOTO_MAX_MANY: [u8; 7] = [0x48, 0xc7, 0x00, 0x0f, 0x27, 0x00, 0x00];
 
 /// Where photos go.
 static PHOTO_FOLDER: OnceLock<PathBuf> = OnceLock::new();
@@ -243,6 +265,16 @@ unsafe fn install_free_camera(base: usize, size: usize) {
     match always {
         Ok(()) => tracing::info!("photo mode: the free camera is always allowed (undressed too)"),
         Err(e) => tracing::warn!(error = %e, "photo mode: the free camera is still refused at times"),
+    }
+    // SAFETY: the caller's promise; each refuses unless its bytes are there.
+    match unsafe { callhook::patch_bytes(base + FIXED_FLAG_CALL, &FIXED_FLAG_CALL_BYTES, &NEVER_FIXED) } {
+        Ok(()) => tracing::info!("photo mode: the [0xa02cf1c] bit 4 fixed-camera fallback is gone"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: the [0xa02cf1c] bit 4 fixed-camera fallback kept"),
+    }
+    // SAFETY: as above.
+    match unsafe { callhook::patch_bytes(base + DIRECTOR_STOP, &DIRECTOR_STOP_BYTES, &NOP6) } {
+        Ok(()) => tracing::info!("photo mode: the director no longer stops on 0x71b8d27b"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: the director still stops on 0x71b8d27b"),
     }
     // SAFETY: the caller's promise; each refuses unless its bytes are there.
     // The call first: without it the checks would let 0xfbcf70's range through anyway.
@@ -484,7 +516,7 @@ fn pictures_folder() -> Option<PathBuf> {
 /// # Safety
 /// As [`install`].
 unsafe fn install_photos(base: usize, size: usize) {
-    if TAKE_CALL_SITE.max(SAVE_CALL_SITE).max(SAVE_STATUS_CALL_SITE) + 5 > size || TAKE >= size {
+    if TAKE_CALL_SITE.max(SAVE_CALL_SITE).max(SAVE_STATUS_CALL_SITE).max(PHOTO_MAX_SITE) + 7 > size || TAKE >= size {
         tracing::warn!("photo mode: not this title build (image too small): photos not kept");
         return;
     }
@@ -494,6 +526,11 @@ unsafe fn install_photos(base: usize, size: usize) {
     if let Err(e) = unsafe { callhook::redirect_call(base + TAKE_CALL_SITE, base + TAKE, taking_photo) } {
         tracing::warn!(error = %e, "photo mode: photo take not hooked, photos not kept");
         return;
+    }
+    // SAFETY: the caller's promise; refused unless the bytes are there.
+    match unsafe { callhook::patch_bytes(base + PHOTO_MAX_SITE, &PHOTO_MAX_BYTES, &PHOTO_MAX_MANY) } {
+        Ok(()) => tracing::info!("photo mode: up to 9999 photos (was 32)"),
+        Err(e) => tracing::warn!(error = %e, "photo mode: the 32 photo limit kept"),
     }
     // SAFETY: the caller's promise; each refuses unless the call is there.
     let patched = unsafe {
