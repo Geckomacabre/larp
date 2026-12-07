@@ -39,6 +39,7 @@
 //! [`sdk`] gives them that table and calls their natives by name, through
 //! `native-names.txt`.
 
+mod pools;
 mod script;
 mod sdk;
 
@@ -752,6 +753,8 @@ pub unsafe fn install(base: usize, size: usize) {
     }
     // SAFETY: the caller's promise.
     unsafe { script::install(base, size) };
+    // SAFETY: the caller's promise.
+    unsafe { pools::install(base, size) };
     let plugins = load_plugins();
     READY.store(true, Ordering::Release);
     println!("mods           Script Hook VI on: {plugins} plugin script(s) from {} (LARP_SHVI)", folder().display());

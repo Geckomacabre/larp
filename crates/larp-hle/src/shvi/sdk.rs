@@ -33,8 +33,11 @@
 //!   as larp must (the title reclaims an unpinned task within frames); `script_object_pin` on that task
 //!   hands the plugin that pin, `script_object_unpin` gives it back, and a pin not taken in
 //!   [`PIN_CLAIM_MS`] is let go. Other objects are not pinned (`SHVI_E_UNSUPPORTED`).
+//! - Entity lists (`world_get_all`): peds, vehicles and objects from the title's pools, references
+//!   made by the engine's own maker ([`super::pools`], modpapi's walk). Pickups are objects here
+//!   (`SHVI_E_UNSUPPORTED`).
 //! - Not here (each answers `SHVI_E_UNSUPPORTED` or null, as the ABI lets a host): the online
-//!   guard (larp runs offline; `is_blocked` is 0), `global_ptr`, entity lists and pointers,
+//!   guard (larp runs offline; `is_blocked` is 0), `global_ptr`, entity pointers,
 //!   statics, present callbacks and the HUD text calls.
 
 use std::collections::{HashMap, HashSet};
@@ -544,8 +547,27 @@ unsafe extern "C" fn global_ptr(_: i32) -> *mut u64 {
     std::ptr::null_mut()
 }
 
-unsafe extern "C" fn world_get_all(_: u32, _: *mut [u64; 2], _: i32) -> i32 {
-    E_UNSUPPORTED
+/// The live entities of a kind (`SHVI_ENTITY_*`: peds, vehicles and objects; pickups are objects on
+/// this build), from the title's pools ([`super::pools`]): up to `max` references, and how many live.
+unsafe extern "C" fn world_get_all(kind: u32, out: *mut [u64; 2], max: i32) -> i32 {
+    if max < 0 || (max > 0 && out.is_null()) {
+        return E_INVALID_ARG;
+    }
+    if !super::in_script() {
+        return E_NOT_READY;
+    }
+    let cells: &mut [[u64; 2]] = if max == 0 {
+        &mut []
+    } else {
+        // SAFETY: the plugin's `max` references (checked non-null).
+        unsafe { std::slice::from_raw_parts_mut(out, max as usize) }
+    };
+    // SAFETY: on the script thread during a plugin's tick (checked above).
+    match unsafe { super::pools::world_get_all(kind, cells) } {
+        super::pools::Walk::Live(n) => i32::try_from(n).unwrap_or(i32::MAX),
+        super::pools::Walk::Unsupported => E_UNSUPPORTED,
+        super::pools::Walk::NotReady => E_NOT_READY,
+    }
 }
 
 unsafe extern "C" fn entity_ptr(_: *const [u64; 2]) -> *mut c_void {
