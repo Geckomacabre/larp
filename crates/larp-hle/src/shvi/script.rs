@@ -103,6 +103,38 @@ pub const GIVE_WEAPON: u32 = 0xFFFF_FF08;
 /// Not an offset: chiev-vi's player switch (their core's sentinel 0xFFFFFF04): 2 cells, a person's 16-byte
 /// reference; 1 return (1 switched, 2 already the player, 0 refused). See [`become_person`].
 pub const BECOME: u32 = 0xFFFF_FF04;
+/// Not an offset: the game's own "playercash" cheat body, `func_040FF1(cheat, 1)` of the cheat program 0xC3607FD5
+/// (file 0xCB466D0841607AEC.ysc, line 138553): $250,000 as an inventory transaction, capped by the free pocket then
+/// bank space, with none of the cheat's unlock checks, notice or telemetry (those are in its dispatcher, not called).
+/// Story cash has no native: `VI_GIVE_ITEM_TO_PED_ASYNC` takes weapon specs only (its check is IS_WEAPON_VALID's
+/// lookup, 0x81790). No global holds the cheat object, so the call waits for the engine's own call of one of the
+/// cheat program's menu-tab handlers (LB or RB pressed): `func_0974F2(cheat, event)` while the cheat entry is off
+/// (func_097399 subscribes it to the tabs at +0x8/+0x10; it unsubscribes itself once both are held with cheats
+/// unlocked), `func_040ADF(cheat, event)` once it is on (func_0984C2, tabs at +0x200/+0x208). It takes the call's first
+/// argument and, once that call has returned, runs the body on the same thread. 0 cells; 1 return (1 ran, 0 no cheat owner). The plugin
+/// presses LB+RB (`pad_press`) just before. Off unless `LARP_SHVI_CASH=1`. See [`cash`].
+pub const CASH: u32 = 0xFFFF_FF09;
+/// The cheat program, its code size on this build, and the two functions used, each checked by its first 16 bytes
+/// (from the program's dump, `LARP_SHVI_DIR\dumps\c3607fd5.bin`).
+const CHEAT_PROGRAM: u32 = 0xC360_7FD5;
+const CHEAT_CODE_SIZE: u32 = 0x9_EF30;
+const CHEAT_TABS: u32 = 0x9_74F2;
+const CHEAT_TABS_HEAD: [u8; 16] =
+    [0x37, 0xAB, 0x25, 0x7A, 0x08, 0xFB, 0x3C, 0x3D, 0x5E, 0x1A, 0x90, 0xA0, 0xC4, 0xDD, 0x0B, 0x16];
+const CHEAT_TABS_ON: u32 = 0x4_0ADF;
+const CHEAT_TABS_ON_HEAD: [u8; 16] =
+    [0x37, 0xAB, 0x25, 0x7A, 0x08, 0xFB, 0x3C, 0x3D, 0x5E, 0x57, 0x14, 0xA0, 0xC4, 0xDD, 0x0B, 0x16];
+const PLAYERCASH: u32 = 0x4_0FF1;
+const PLAYERCASH_HEAD: [u8; 16] =
+    [0xD6, 0x96, 0x4F, 0xAF, 0xA7, 0xB6, 0xB7, 0x8C, 0xD7, 0x32, 0xAA, 0x50, 0x62, 0xF6, 0xC2, 0x55];
+/// The cheat object's fields read for the log and the check: its flags, and the owner `func_040FF1` takes the
+/// player's inventory and transaction service from.
+const CHEAT_FLAGS: usize = 0x260;
+const CHEAT_OWNER: usize = 0x248;
+const CHEAT_TABS_ON_LEFT: usize = 0x200;
+const CHEAT_TABS_ON_RIGHT: usize = 0x208;
+/// How long a [`CASH`] request waits for the engine's menu-tab call.
+const CASH_WAIT_MS: u64 = 6000;
 /// `object*(const ref16*)`: the engine's resolver of a reference to its ped (IsA(CPed), else 0). Its bytes at
 /// [0, 6), [10, 14) and [15, 35); a call and a jump's offsets between.
 const RESOLVE_PED: usize = 0x526_E340;
@@ -169,6 +201,12 @@ static LOGGED: AtomicU32 = AtomicU32::new(0);
 static ARMED_N: AtomicU32 = AtomicU32::new(0);
 static NOT_IDLE_N: AtomicU32 = AtomicU32::new(0);
 static NO_PROGRAM_N: AtomicU32 = AtomicU32::new(0);
+/// [`CASH`] allowed (`LARP_SHVI_CASH=1`), and a cash request waits: then only the cheat program's menu-tab call arms.
+static CASH_ON: AtomicBool = AtomicBool::new(false);
+static CASH_WAITING: AtomicBool = AtomicBool::new(false);
+/// Menu-tab calls seen while a cash request waited: on another OS thread, or nested in a running script call.
+static CASH_OTHER_THREAD_N: AtomicU32 = AtomicU32::new(0);
+static CASH_NOT_IDLE_N: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -195,6 +233,8 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static SAVED_RET: Cell<u64> = const { Cell::new(0) };
     static SAVED_THREAD: Cell<usize> = const { Cell::new(0) };
+    /// The armed call was the cheat program's menu-tab call: (the program, its first argument: the cheat object).
+    static CASH_AT: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Inside a script call of ours on this thread: the title's natives it reaches must not tick plugin
@@ -238,21 +278,62 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     if !WORK.load(Ordering::Relaxed) || SERVICING.get() || ARMED.get() {
         return;
     }
+    // A cash request waits: only the cheat program's menu-tab call is taken (its first argument is the cheat object).
+    let anchor = if CASH_WAITING.load(Ordering::Relaxed) {
+        // SAFETY: the thunk's saved registers.
+        match cash_anchor(unsafe { &*regs }) {
+            Some(at) => at,
+            None => return,
+        }
+    } else {
+        (0, 0)
+    };
     // SAFETY: plain query.
     if unsafe { GetCurrentThreadId() } != super::OWNER.load(Ordering::Relaxed) {
+        if anchor.0 != 0 {
+            CASH_OTHER_THREAD_N.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
     // SAFETY: the thunk's saved registers.
     let r = unsafe { &mut *regs };
     let thread = r.rcx as usize;
     if thread == 0 || !idle(thread) {
+        if anchor.0 != 0 {
+            CASH_NOT_IDLE_N.fetch_add(1, Ordering::Relaxed);
+        }
         return;
     }
+    CASH_AT.set(anchor);
     SAVED_RET.set(r.ret);
     SAVED_THREAD.set(thread);
     ARMED.set(true);
     ARMED_N.fetch_add(1, Ordering::Relaxed);
     r.ret = STUB.load(Ordering::Relaxed) as u64;
+}
+
+/// `script_call(thread, fn*, argc, args*, ...)` about to run one of the cheat program's menu-tab handlers
+/// (`func_0974F2` or `func_040ADF`): (the program, its first argument). Both are delegates bound to the cheat object
+/// (`Delegate.Ctor(d, p0, ...)` in func_097399 / func_0984C2), so the engine is expected to pass it first.
+fn cash_anchor(r: &Regs) -> Option<(usize, u64)> {
+    static TOLD: AtomicU32 = AtomicU32::new(0);
+    let fnref = r.rdx as usize;
+    if fnref < 0x10000 || !matches!(read::<u32>(fnref), CHEAT_TABS | CHEAT_TABS_ON) {
+        return None;
+    }
+    let program = read::<usize>(fnref + 8);
+    if program < 0x10000 || read::<u32>(program + PROGRAM_NAME) != CHEAT_PROGRAM {
+        return None;
+    }
+    let (argc, args) = (r.r8 as u32, r.r9 as usize);
+    if argc != 2 || args < 0x10000 {
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::warn!(argc, args = format_args!("{args:#x}"), "shvi: cash: a menu-tab call of the cheat program not taken (not 2 cells)");
+        }
+        return None;
+    }
+    let p0 = read::<u64>(args);
+    (p0 >= 0x10000).then_some((program, p0))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -404,6 +485,14 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         // SAFETY: on the owner thread at an outermost return, where chiev-vi's core runs it too.
         return Some(unsafe { become_person(base, &q.args) });
     }
+    if q.offset == CASH {
+        let (program, cheat) = CASH_AT.replace((0, 0));
+        if program == 0 {
+            return None; // not the menu-tab call's return: keep waiting
+        }
+        // SAFETY: on the owner thread at the outermost return of the engine's own call into the cheat program.
+        return Some(unsafe { cash(base, thread, program, cheat) });
+    }
     let Some(program) = find_program(thread, q.program) else {
         NO_PROGRAM_N.fetch_add(1, Ordering::Relaxed);
         return None;
@@ -553,6 +642,106 @@ unsafe fn become_person(base: usize, args: &[u64; 16]) -> (i32, [u64; 4], u64) {
         );
         (OK, [u64::from(after == npc), 0, 0, 0], 0)
     }
+}
+
+/// `[at, at + n)` lies in committed memory that can be read.
+fn readable(at: usize, n: usize) -> bool {
+    // SAFETY: plain query of a zeroed structure.
+    let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: as above.
+    if unsafe { VirtualQuery(at as _, &mut m, std::mem::size_of_val(&m)) } == 0 || m.State != MEM_COMMIT {
+        return false;
+    }
+    const READ: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80; // READONLY, READWRITE, WRITECOPY, EXECUTE_READ(+WRITE/COPY)
+    m.Protect & READ != 0 && m.Protect & 0x100 == 0 && at + n <= m.BaseAddress as usize + m.RegionSize
+}
+
+/// [`CASH`]: `func_040FF1(cheat, 1)` on `thread`, right after the engine's own call of the menu-tab handler on it
+/// returned, with the program and the cheat object that call was given. Everything is checked first; nothing is
+/// called if a check fails.
+unsafe fn cash(base: usize, thread: usize, program: usize, cheat: u64) -> (i32, [u64; 4], u64) {
+    let code = read::<usize>(program + PROGRAM_CODE);
+    let size = read::<u32>(program + PROGRAM_CODE_SIZE);
+    // SAFETY: inside the program's code (both offsets + 16 < its size, checked first).
+    let head = |at: u32| unsafe { std::slice::from_raw_parts((code + at as usize) as *const u8, 16) };
+    if code == 0
+        || size != CHEAT_CODE_SIZE
+        || head(CHEAT_TABS) != CHEAT_TABS_HEAD
+        || head(CHEAT_TABS_ON) != CHEAT_TABS_ON_HEAD
+        || head(PLAYERCASH) != PLAYERCASH_HEAD
+    {
+        tracing::warn!(code = format_args!("{code:#x}"), size = format_args!("{size:#x}"), "shvi: cash refused: program 0xC3607FD5 is not as this build has it");
+        return (UNSUPPORTED, [0; 4], 0);
+    }
+    let object = cheat as usize;
+    if !readable(object, CHEAT_TABS_ON_RIGHT + 8) {
+        tracing::warn!(cheat = format_args!("{cheat:#x}"), "shvi: cash refused: the menu-tab handler's first argument is not a readable object");
+        return (UNSUPPORTED, [0; 4], 0);
+    }
+    let flags = read::<u32>(object + CHEAT_FLAGS);
+    let owner = read::<u64>(object + CHEAT_OWNER);
+    // The cheat object as the two handlers use it: its menu-tab actions at +0x8/+0x10 (cheat entry off) or
+    // +0x200/+0x208 (on), flags in the low bits of +0x260 (the cheat script uses bits 0 to 8 only).
+    let (tab_left, tab_right) = (read::<u64>(object + 0x8), read::<u64>(object + 0x10));
+    let (on_left, on_right) = (read::<u64>(object + CHEAT_TABS_ON_LEFT), read::<u64>(object + CHEAT_TABS_ON_RIGHT));
+    let tabs = (tab_left != 0 && tab_right != 0) || (on_left != 0 && on_right != 0);
+    if !tabs || flags >= 0x1000 || (owner != 0 && !readable(owner as usize, 8)) {
+        tracing::warn!(
+            cheat = format_args!("{cheat:#x}"),
+            flags = format_args!("{flags:#x}"),
+            tabs = format_args!("{tab_left:x}:{tab_right:x} {on_left:x}:{on_right:x}"),
+            owner = format_args!("{owner:#x}"),
+            "shvi: cash refused: the menu-tab handler's first argument does not look like the cheat object"
+        );
+        return (UNSUPPORTED, [0; 4], 0);
+    }
+    if owner == 0 {
+        // func_040FF1 would add nothing without it.
+        tracing::info!(cheat = format_args!("{cheat:#x}"), flags = format_args!("{flags:#x}"), "shvi: cash not given: the cheat object has no owner yet");
+        return (OK, [0; 4], 0);
+    }
+    let state = read::<u8>(thread + THREAD_STATE);
+    let top = read::<usize>(thread + THREAD_TOP);
+    let frame = read::<usize>(thread + THREAD_FRAME);
+    let f = FnRef { offset: PLAYERCASH, pad: 0, program };
+    let args = [cheat, 1u64];
+    let mut ret = [0u64; 4];
+    let mut saved = HeapSave([0; 16]);
+    // SAFETY: the title's functions (bytes checked at install), called as `run` calls them; the thread idle, at the
+    // return of the engine's own call into this program on it.
+    unsafe {
+        let enter: extern "system" fn(*mut u32, u32) -> *mut u32 = std::mem::transmute(base + HEAP_ENTER);
+        let leave: extern "system" fn(*mut u32) -> i64 = std::mem::transmute(base + HEAP_LEAVE);
+        let call: extern "system" fn(usize, *const FnRef, u32, *const u64, *mut u64, u32) -> i64 =
+            std::mem::transmute(base + SCRIPT_CALL);
+        enter(saved.0.as_mut_ptr(), HEAP);
+        ((thread + THREAD_STATE) as *mut u8).write(1);
+        call(thread, &f, 2, args.as_ptr(), ret.as_mut_ptr(), 0);
+        leave(saved.0.as_mut_ptr());
+    }
+    let after = read::<u8>(thread + THREAD_STATE);
+    let (top2, frame2) = (read::<usize>(thread + THREAD_TOP), read::<usize>(thread + THREAD_FRAME));
+    // SAFETY: the thread's own fields, put back as the game's call left them.
+    unsafe {
+        if top2 != top || frame2 != frame {
+            tracing::warn!(top, top2, frame, frame2, "shvi: the cash call left the thread's stack moved: put back");
+            ((thread + THREAD_TOP) as *mut usize).write(top);
+            ((thread + THREAD_FRAME) as *mut usize).write(frame);
+        }
+        ((thread + THREAD_STATE) as *mut u8).write(state);
+    }
+    tracing::info!(
+        thread = format_args!("{thread:#x}"),
+        cheat = format_args!("{cheat:#x}"),
+        flags = format_args!("{flags:#x}"),
+        owner = format_args!("{owner:#x}"),
+        returned = after == 2,
+        "shvi: cash: the game's playercash body ran (func_040FF1 of 0xC3607FD5, heap 2)"
+    );
+    if after != 2 {
+        return (FAILED, [0; 4], 0);
+    }
+    (OK, [1, 0, 0, 0], 0)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -801,8 +990,17 @@ unsafe fn unpin_now(pin: u64) {
 // What plugins call
 
 /// The calls allowed: `(offset, argc, retc)` in program 0x48391B87.
-const ALLOWED: [(u32, u32, u32); 8] =
-    [(PED, 13, 1), (OBJECT, 10, 1), (VEHICLE, 13, 1), (BECOME, 2, 1), (LOOK_FINALIZE, 13, 1), (LOOK_APPLY, 13, 1), (LOOK_OUTFIT, 13, 1), (GIVE_WEAPON, 13, 1)];
+const ALLOWED: [(u32, u32, u32); 9] = [
+    (PED, 13, 1),
+    (OBJECT, 10, 1),
+    (VEHICLE, 13, 1),
+    (BECOME, 2, 1),
+    (LOOK_FINALIZE, 13, 1),
+    (LOOK_APPLY, 13, 1),
+    (LOOK_OUTFIT, 13, 1),
+    (GIVE_WEAPON, 13, 1),
+    (CASH, 0, 1),
+];
 
 /// `script_call(program, offset, args, argc, ret, retc, pin)`: runs a script function of the title's
 /// (one of [`ALLOWED`]) on a script thread under heap 2 and waits for it (the calling plugin script
@@ -831,6 +1029,10 @@ pub unsafe extern "C" fn script_call(
         tracing::warn!(program = format_args!("{program:#x}"), offset = format_args!("{offset:#x}"), argc, retc, "shvi: script call refused: not one larp allows");
         return UNSUPPORTED;
     }
+    if offset == CASH && !CASH_ON.load(Ordering::Relaxed) {
+        tracing::warn!("shvi: cash refused: off (LARP_SHVI_CASH=1 turns it on)");
+        return UNSUPPORTED;
+    }
     if (args.is_null() && argc > 0) || (ret.is_null() && retc > 0) {
         return INVALID;
     }
@@ -846,8 +1048,10 @@ pub unsafe extern "C" fn script_call(
         ret: [0; 4],
         pin_id: 0,
     };
-    // SAFETY: the plugin's argc cells.
-    q.args[..argc as usize].copy_from_slice(unsafe { std::slice::from_raw_parts(args, argc as usize) });
+    if argc > 0 {
+        // SAFETY: the plugin's argc cells.
+        q.args[..argc as usize].copy_from_slice(unsafe { std::slice::from_raw_parts(args, argc as usize) });
+    }
     let deadline = super::now_ms() + 3000;
     loop {
         {
@@ -863,6 +1067,13 @@ pub unsafe extern "C" fn script_call(
         // SAFETY: in a plugin script's fiber (checked above).
         unsafe { super::script_wait(0) };
     }
+    // A cash request waits for the engine's menu-tab call (the plugin presses LB+RB), so it has longer.
+    let deadline = if offset == CASH {
+        CASH_WAITING.store(true, Ordering::Relaxed);
+        super::now_ms() + CASH_WAIT_MS
+    } else {
+        deadline
+    };
     WORK.store(true, Ordering::Relaxed);
     loop {
         // SAFETY: as above. The request runs (whole) between two ticks of this fiber, never across one
@@ -870,6 +1081,7 @@ pub unsafe extern "C" fn script_call(
         unsafe { super::script_wait(0) };
         let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some_and(|r| r.done) {
+            CASH_WAITING.store(false, Ordering::Relaxed);
             let r = slot.take().unwrap_or(q);
             // SAFETY: the plugin's retc cells and pin cell.
             unsafe {
@@ -882,6 +1094,14 @@ pub unsafe extern "C" fn script_call(
         }
         if super::now_ms() > deadline {
             *slot = None;
+            if offset == CASH {
+                CASH_WAITING.store(false, Ordering::Relaxed);
+                tracing::warn!(
+                    other_thread = CASH_OTHER_THREAD_N.load(Ordering::Relaxed),
+                    nested = CASH_NOT_IDLE_N.load(Ordering::Relaxed),
+                    "shvi: cash: the cheat program's menu-tab call (LB+RB) was not taken in time (counts since start: seen on another thread, seen nested)"
+                );
+            }
             tracing::warn!(
                 offset = format_args!("{offset:#x}"),
                 returns_taken = ARMED_N.load(Ordering::Relaxed),
@@ -945,6 +1165,10 @@ pub unsafe fn install(base: usize, size: usize) {
         return;
     }
     READY.store(true, Ordering::Release);
+    if std::env::var("LARP_SHVI_CASH").is_ok_and(|v| v == "1") {
+        CASH_ON.store(true, Ordering::Relaxed);
+        tracing::info!("shvi: cash on (LARP_SHVI_CASH=1): the game's playercash body runs at the cheat program's menu-tab call");
+    }
     if std::env::var("LARP_SHVI_PROGRAMS").is_ok_and(|v| v == "1") {
         *WATCH_T0.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
         WATCH.store(true, Ordering::Relaxed);

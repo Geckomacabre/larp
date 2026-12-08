@@ -647,9 +647,9 @@ unsafe extern "C" fn script_function_call(
     retc: u32,
 ) -> i32 {
     release_stale_pins();
-    // What the wrappers return is a task, pinned at the call's return ([`super::script::BECOME`]
-    // returns a status, not an object).
-    let pinned = retc >= 1 && !ret.is_null() && offset != super::script::BECOME;
+    // What the wrappers return is a task, pinned at the call's return ([`super::script::BECOME`] and
+    // [`super::script::CASH`] return a status, not an object).
+    let pinned = retc >= 1 && !ret.is_null() && offset != super::script::BECOME && offset != super::script::CASH;
     let mut pin = 0u64;
     let pin_cell = if pinned { std::ptr::addr_of_mut!(pin) } else { std::ptr::null_mut() };
     // SAFETY: the plugin's cells as the ABI gives them (larp checks the call, and the pointers it
