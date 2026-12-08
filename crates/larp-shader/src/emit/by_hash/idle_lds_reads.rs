@@ -28,6 +28,13 @@
     //   same mask, and a lane outside it holds a float's bits there: an NVIDIA card with its
     //   shader error reporting on stops the program at such a read ("Out-Of-Range Address").
     0x5b2ce592c3a5dd09, // CS_DensityShadowMapMips
+    // - CS_TV_Tiled and TV_Tiled_LocalLights: the read of the tile's max and min words (LDS[0]
+    //   and LDS[1], 0x4c4 / 0x4e4) by the lanes that `v_cmpx_eq_u32 exec, 0, v14` and the
+    //   `s_andn2_b64` after it (0x454-0x470 / 0x468-0x490) take out of EXEC: v22, the address
+    //   register, is set to 0 under that EXEC (0x4ac / 0x4d4), and a lane outside it still holds
+    //   a gathered texel's bits there (`image_gather4_lz v[20:23]`, 0xe8 / 0xf8).
+    0x5dc3b25986622949, // CS_TV_Tiled
+    0x6f225b641c5b0708, // TV_Tiled_LocalLights
     // The other programs that read LDS in a form with skips or early-outs left out and have no
     // replacement shader: the same holds for each (every `ds_read` behind a branch left out is
     // reached by the lanes the console kept from it), the places not listed one by one.
