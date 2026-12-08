@@ -571,11 +571,30 @@ fn cheat_fields(object: usize) -> Option<(u32, u64, bool, bool)> {
     Some((flags, owner, tabs, owner != 0 && readable(owner as usize, 8)))
 }
 
-/// The noted cheat object, if it still is one now: the same header, flags in the script's bits (0 to 8), a tab pair set
-/// (active), an owner that can be read.
+/// The noted cheat object, if it still is one now: flags in the script's bits (0 to 8), a tab pair set (active), an owner
+/// that can be read; and, unless larp holds it pinned (then it cannot have been freed), the same header as when noted
+/// (whether that word ever changes on a live object is not known: a pinned object's change is only logged).
 fn cheat_usable(c: &Cheat) -> bool {
-    if !c.active || read_header(c.object) != Some(c.header) {
+    if !c.active {
         return false;
+    }
+    let pinned = *CHEAT_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    let held = pinned.0 == c.object && pinned.1 != 0;
+    let header = read_header(c.object);
+    if header != Some(c.header) {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 4 {
+            tracing::info!(
+                cheat = format_args!("{:#x}", c.object),
+                noted = format_args!("{:#x}", c.header),
+                now = format_args!("{:#x}", header.unwrap_or(0)),
+                pinned = held,
+                "shvi: cash: the cheat object's header word changed since it was noted"
+            );
+        }
+        if !held {
+            return false;
+        }
     }
     matches!(cheat_fields(c.object), Some((flags, _, true, true)) if flags < 0x200)
 }
