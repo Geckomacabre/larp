@@ -2256,6 +2256,16 @@ pub fn vignette(blake3_hex: &str, base: usize) {
         Ok(()) => tracing::debug!("hook: the time cycle's vignette request at title+{:#x} (the vignette option)", v.site),
         Err(e) => tracing::warn!("hook: the vignette request at title+{:#x} not placed: {e}; the vignette option does nothing", v.site),
     }
+    // The aiming and fast-driving dark corners (exposure profiles): switched
+    // by the same option, only where both bytes are the expected `jne`.
+    // SAFETY: inside the mapped image, read before the title runs.
+    let found = v.spotmeter.map(|rva| unsafe { ((base + rva) as *const u8).read_volatile() });
+    if found == [0x75, 0x75] {
+        larp_hle::vignette::spotmeter_sites(v.spotmeter.map(|rva| base + rva));
+        tracing::debug!("hook: the spotmeter profiles at title+{:#x} and +{:#x} (the vignette option)", v.spotmeter[0], v.spotmeter[1]);
+    } else {
+        tracing::warn!("hook: the spotmeter jumps are {found:02x?}, not jne: aiming and fast-driving corners stay");
+    }
 }
 
 /// Mip streaming's decisions as they were, for the diagnostics counts

@@ -1969,6 +1969,9 @@ const HOOKS: &[Hooks] = &[Hooks {
         site: 0x162_F21D,
         target: 0x49_B3F0,
         intensity_at: 0x30,
+        // The `jne` before the SPOTMETER_aiming and SPOTMETER_fast lookups in
+        // title+0x49_6970 (SomeBuddy23/vi-vignette 0.2.1, from VI-Patch).
+        spotmeter: [0x49_6AB6, 0x49_6B51],
     }),
 }];
 
@@ -2032,6 +2035,12 @@ pub struct Vignette {
     pub target: usize,
     /// The intensity's offset in the request (an f32; r8 at the call).
     pub intensity_at: usize,
+    /// Offsets in the image of the two `jne` (0x75) in the exposure
+    /// profile blend (title+0x49_6970) that guard the lookups of the
+    /// `SPOTMETER_aiming` and `SPOTMETER_fast` profiles: the dark corners
+    /// while aiming and while driving fast. Made `jmp` (0xEB) while the
+    /// option is off, so neither profile is blended in.
+    pub spotmeter: [usize; 2],
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.

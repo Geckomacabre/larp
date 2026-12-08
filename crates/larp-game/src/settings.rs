@@ -374,7 +374,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "vignette",
         page: Page::Picture,
         label: "Vignette",
-        about: "The darkened corners and edges of the picture that the title's time cycle adds (off takes them away; vignettes the title's effects ask for still show). Game build 1.0.2.1 only.",
+        about: "The darkened corners and edges of the picture: the time cycle's, and the ones while aiming and driving fast (off takes them away; vignettes the title's effects ask for still show). Game build 1.0.2.1 only.",
         // The time cycle's request to the title's vignette slots
         // (`crate::hooks::Vignette`).
         target: Target::Vignette,
