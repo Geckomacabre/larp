@@ -67,6 +67,19 @@ static BASE: AtomicUsize = AtomicUsize::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
 /// The thread that runs plugin scripts (the first script thread with a handler object).
 static OWNER: AtomicU32 = AtomicU32::new(0);
+/// When a script thread first came by with a handler (ms + 1; 0 not yet), and how long threads are
+/// watched from then before plugins are given one.
+static FIRST_HANDLER_MS: AtomicU64 = AtomicU64::new(0);
+const OWNER_WATCH_MS: u64 = 6_000;
+/// The frame of the last tick of portable plugin scripts ([`follow_handler`]), and a tick running.
+static LAST_FRAME_ANY: AtomicU64 = AtomicU64::new(u64::MAX);
+/// `LARP_SHVI_FOLLOW=script`: the title's script thread the plugins' ticks run under (the one their home ticks
+/// first came under), and when a tick last ran under it (ms).
+static HOME_SCRIPT: AtomicUsize = AtomicUsize::new(0);
+static LAST_ANY_MS: AtomicU64 = AtomicU64::new(0);
+/// Under `script`, the home thread runs portable plugins itself when their script has not come by for this long.
+const HOME_SCRIPT_STALE_MS: u64 = 1000;
+static BUSY: AtomicBool = AtomicBool::new(false);
 /// The frame of the last tick.
 static LAST_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The fiber of the title's script thread during a tick (0 outside one).
@@ -159,9 +172,11 @@ struct Call {
 static mut CALL: Call = Call { hash: 0, args: [0; 32], count: 0, ret: [0; 16] };
 static WRONG_THREAD: AtomicU64 = AtomicU64::new(0);
 
+/// Whether this OS thread is inside a plugin tick right now (one tick at a time, see `BUSY`). Not "the owner
+/// thread": in follow modes ticks run on other threads too, and refusing their natives there made vimp read its
+/// replica peds as gone and make them again and again (2026-12-08, clones of the player in script mode).
 fn in_script() -> bool {
-    // SAFETY: plain query.
-    MAIN_FIBER.load(Ordering::Relaxed) != 0 && unsafe { GetCurrentThreadId() } == OWNER.load(Ordering::Relaxed)
+    MAIN_FIBER.load(Ordering::Relaxed) != 0 && IN_TICK.get()
 }
 
 unsafe extern "C" fn native_init(hash: u64) {
@@ -329,45 +344,179 @@ fn poll_keyboard() {
     }
 }
 
-/// Runs every plugin script whose wait is over, on this (the owner) thread.
-unsafe fn tick() {
+/// What the ticks did since the last `shvi: ticks` line (every 15 s): how often they ran, how many
+/// title frames went by between them, and how long each plugin script held the script thread (a
+/// plugin that ran ~5 times a second with the title at 57 fps, 2026-12-08, is how this came in).
+#[derive(Default)]
+struct TickStats {
+    since: Option<std::time::Instant>,
+    ticks: u32,
+    last_frame: Option<u64>,
+    /// Ticks that came more than one frame after the last, and the longest such gap (frames).
+    late: u32,
+    max_frame_gap: u64,
+    total_us: u64,
+    max_us: u64,
+    sdk_us: u64,
+    sdk_max_us: u64,
+    /// Per script index: module, total and longest time in its fiber (us), switches into it.
+    scripts: Vec<(usize, u64, u64, u32)>,
+    /// The title's script under which ticks ran and the OS thread: (script thread, its id, OS thread, ticks).
+    under: Vec<(usize, u32, u32, u32)>,
+}
+
+static STATS: Mutex<Option<TickStats>> = Mutex::new(None);
+
+fn note_tick(frame: u64, took_us: u64, sdk_us: u64, per_script: &[(usize, usize, u64)]) {
+    let mut g = STATS.lock().unwrap_or_else(|e| e.into_inner());
+    let st = g.get_or_insert_with(TickStats::default);
+    let now = std::time::Instant::now();
+    let since = *st.since.get_or_insert(now);
+    st.ticks += 1;
+    if let Some(l) = st.last_frame {
+        let gap = frame.saturating_sub(l);
+        if gap > 1 {
+            st.late += 1;
+        }
+        st.max_frame_gap = st.max_frame_gap.max(gap);
+    }
+    st.last_frame = Some(frame);
+    let (sthread, sid) = script::current_script();
+    // SAFETY: plain query.
+    let os = unsafe { GetCurrentThreadId() };
+    if let Some(u) = st.under.iter_mut().find(|u| u.0 == sthread && u.1 == sid && u.2 == os) {
+        u.3 += 1;
+    } else if st.under.len() < 32 {
+        st.under.push((sthread, sid, os, 1));
+    }
+    st.total_us += took_us;
+    st.max_us = st.max_us.max(took_us);
+    st.sdk_us += sdk_us;
+    st.sdk_max_us = st.sdk_max_us.max(sdk_us);
+    for &(i, module, us) in per_script {
+        if st.scripts.len() <= i {
+            st.scripts.resize(i + 1, (0, 0, 0, 0));
+        }
+        let s = &mut st.scripts[i];
+        s.0 = module;
+        s.1 += us;
+        s.2 = s.2.max(us);
+        s.3 += 1;
+    }
+    let secs = now.duration_since(since).as_secs_f32();
+    if secs >= 15.0 {
+        let n = st.ticks.max(1) as f32;
+        let mut per = String::new();
+        for (i, (module, total, max, runs)) in st.scripts.iter().enumerate() {
+            if *runs > 0 {
+                per += &format!(" [{i} {module:#x}: {runs} runs, avg {:.2} max {:.1} ms]", *total as f32 / 1000.0 / *runs as f32, *max as f32 / 1000.0);
+            }
+        }
+        tracing::info!(
+            "shvi: ticks {:.1}/s ({} late, up to {} frames apart); a tick takes avg {:.2} max {:.1} ms; sdk ticks avg {:.2} max {:.1} ms; scripts:{}",
+            st.ticks as f32 / secs,
+            st.late,
+            st.max_frame_gap,
+            st.total_us as f32 / 1000.0 / n,
+            st.max_us as f32 / 1000.0,
+            st.sdk_us as f32 / 1000.0 / n,
+            st.sdk_max_us as f32 / 1000.0,
+            per
+        );
+        let mut threads = String::new();
+        for (id, calls, frames, handled) in THREADS.lock().unwrap_or_else(|e| e.into_inner()).drain(..) {
+            threads += &format!(
+                " [thread {id}{}: {:.0} natives/s, in {:.1} frames/s, {:.1} with a handler]",
+                if id == OWNER.load(Ordering::Relaxed) { " (plugins)" } else { "" },
+                calls as f32 / secs,
+                frames as f32 / secs,
+                handled as f32 / secs
+            );
+        }
+        tracing::info!("shvi: script threads (frame counter {}):{}", frame, threads);
+        let mut under = st.under.clone();
+        under.sort_by_key(|u| std::cmp::Reverse(u.3));
+        let under: String = under.iter().map(|(t, id, os, n)| format!(" [{t:#x} id {id} on {os}: {n}]")).collect();
+        tracing::info!("shvi: ticks ran under these title scripts (script thread, id, OS thread: ticks):{}", under);
+        let last_frame = st.last_frame;
+        *st = TickStats { since: Some(now), last_frame, ..Default::default() };
+    }
+}
+
+/// Runs the plugin scripts whose wait is over, on this script thread: those that keep to one thread
+/// when `home` (this is theirs), those that may change thread when `any`.
+unsafe fn tick(frame: u64, home: bool, any: bool) {
+    let now = now_ms();
+    if any {
+        LAST_ANY_MS.store(now, Ordering::Relaxed);
+    }
+    let mut any = any;
+    if home && follow_mode() == Follow::Script {
+        let stale = now.saturating_sub(LAST_ANY_MS.load(Ordering::Relaxed)) > HOME_SCRIPT_STALE_MS;
+        let (cur, id) = script::current_script();
+        let hs = HOME_SCRIPT.load(Ordering::Relaxed);
+        if cur != 0 && (hs == 0 || (stale && cur != hs)) {
+            HOME_SCRIPT.store(cur, Ordering::Relaxed);
+            tracing::info!(script_thread = format_args!("{cur:#x}"), id, was = format_args!("{hs:#x}"), "shvi: plugin scripts now run whenever this title script comes by, on any thread (LARP_SHVI_FOLLOW=script)");
+        }
+        // Their script not seen for a while: run them here as before.
+        any |= stale;
+    }
+    // Keys, SDK tick callbacks and what SDK plugins drew go with the more frequent tick.
+    let main = if follow_handler() { any } else { home };
+    let tick_start = std::time::Instant::now();
+    let mut per_script: Vec<(usize, usize, u64)> = Vec::new();
     // SAFETY: plain queries and the documented fiber calls; converted back at the end if we converted.
     unsafe {
         let was_fiber = IsThreadAFiber() != 0;
-        let main = if was_fiber { current_fiber() } else { ConvertThreadToFiber(std::ptr::null()) as usize };
-        if main == 0 {
+        let main_fiber = if was_fiber { current_fiber() } else { ConvertThreadToFiber(std::ptr::null()) as usize };
+        if main_fiber == 0 {
             return;
         }
-        MAIN_FIBER.store(main, Ordering::Relaxed);
-        poll_keyboard();
+        MAIN_FIBER.store(main_fiber, Ordering::Relaxed);
+        if main {
+            poll_keyboard();
+        }
         // SDK plugins' tick callbacks: natives allowed (the tick's own fiber is set), no wait.
-        sdk::run_ticks();
+        let sdk_start = std::time::Instant::now();
+        if main {
+            sdk::run_ticks();
+        }
+        let sdk_us = sdk_start.elapsed().as_micros() as u64;
         let now = now_ms();
         let count = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner()).len();
         for i in 0..count {
-            let fiber = {
+            let (fiber, module) = {
                 let mut list = SCRIPTS.lock().unwrap_or_else(|e| e.into_inner());
                 let s = &mut list[i];
                 if s.wake > now {
                     continue;
                 }
+                if !(if portable(s.module) { any } else { home }) {
+                    continue;
+                }
                 if s.fiber == 0 {
                     s.fiber = CreateFiber(1 << 20, Some(fiber_main), i as *const c_void) as usize;
                 }
-                s.fiber
+                (s.fiber, s.module)
             };
             if fiber != 0 {
+                let t = std::time::Instant::now();
                 CURRENT.store(i, Ordering::Relaxed);
                 SwitchToFiber(fiber as *const c_void);
                 CURRENT.store(usize::MAX, Ordering::Relaxed);
+                per_script.push((i, module, t.elapsed().as_micros() as u64));
             }
         }
         // What SDK plugins drew this frame, to the overlay.
-        sdk::end_frame();
+        if main {
+            sdk::end_frame();
+        }
         MAIN_FIBER.store(0, Ordering::Relaxed);
         if !was_fiber {
             ConvertFiberToThread();
         }
+        note_tick(frame, tick_start.elapsed().as_micros() as u64, sdk_us, &per_script);
     }
 }
 
@@ -381,6 +530,46 @@ fn current_fiber() -> usize {
 
 thread_local! {
     static IN_TICK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This thread's native calls since its last flush: calls, frames it called in, frames in
+    /// which a call came with a handler object, and the last frame seen / whether it had one.
+    static SEEN: std::cell::Cell<(u64, u32, u32, u64, bool)> = const { std::cell::Cell::new((0, 0, 0, u64::MAX, false)) };
+}
+
+/// Per script thread (id): native calls, frames called in, frames with a handler object, since the
+/// last `shvi: ticks` line. Which thread sees which frames tells why plugins ran on ~1 frame in 6
+/// (2026-12-08).
+static THREADS: Mutex<Vec<(u32, u64, u32, u32)>> = Mutex::new(Vec::new());
+
+/// Counts this native call for [`THREADS`]; `get` is the title's handler getter.
+fn note_native(frame: u64, get: extern "system" fn() -> usize) {
+    SEEN.with(|c| {
+        let (mut calls, mut frames, mut handled, mut last, mut had) = c.get();
+        calls += 1;
+        if frame != last {
+            if last != u64::MAX && frames >= 30 {
+                // SAFETY: plain query.
+                let me = unsafe { GetCurrentThreadId() };
+                let mut t = THREADS.lock().unwrap_or_else(|e| e.into_inner());
+                match t.iter_mut().find(|x| x.0 == me) {
+                    Some(x) => {
+                        x.1 += calls;
+                        x.2 += frames;
+                        x.3 += handled;
+                    }
+                    None => t.push((me, calls, frames, handled)),
+                }
+                (calls, frames, handled) = (0, 0, 0);
+            }
+            frames += 1;
+            last = frame;
+            had = false;
+        }
+        if !had && get() != 0 {
+            had = true;
+            handled += 1;
+        }
+        c.set((calls, frames, handled, last, had));
+    });
 }
 
 /// What `hook_entry`'s thunk calls. Its stack arithmetic assumes a function entry (rsp = 8 mod 16
@@ -399,31 +588,130 @@ unsafe extern "C" fn at_native(_regs: *mut Regs) {
         return;
     }
     let frame = larp_gpu::frame::current();
-    if LAST_FRAME.load(Ordering::Relaxed) == frame {
+    // SAFETY: the title's getter (bytes checked at install): no arguments, a pointer back.
+    let get: extern "system" fn() -> usize =
+        unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SCRIPT_HANDLER) };
+    note_native(frame, get);
+    let mode = follow_mode();
+    let home_due = LAST_FRAME.load(Ordering::Relaxed) != frame;
+    let mut any_due = mode != Follow::Off && LAST_FRAME_ANY.load(Ordering::Relaxed) != frame;
+    if any_due && mode == Follow::Script {
+        // Only under the plugins' own title script (its handler made their references), on whichever thread runs it.
+        let hs = HOME_SCRIPT.load(Ordering::Relaxed);
+        any_due = hs != 0 && script::current_script().0 == hs;
+    }
+    if !home_due && !any_due {
         return;
     }
     // SAFETY: plain query.
     let me = unsafe { GetCurrentThreadId() };
     let owner = OWNER.load(Ordering::Relaxed);
-    if owner != 0 && owner != me {
+    if !any_due && owner != 0 && owner != me {
         return;
     }
-    // SAFETY: the title's getter (bytes checked at install): no arguments, a pointer back.
-    let get: extern "system" fn() -> usize =
-        unsafe { std::mem::transmute(BASE.load(Ordering::Relaxed) + SCRIPT_HANDLER) };
-    if get() == 0 {
+    if get() == 0 || IN_TICK.get() {
         return;
     }
-    if owner == 0 && OWNER.compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
-        tracing::info!(thread = me, "shvi: plugin scripts run on this script thread");
-    }
-    if LAST_FRAME.swap(frame, Ordering::Relaxed) == frame || IN_TICK.get() {
+    let home = home_due && is_owner(me);
+    if !home && !any_due {
         return;
     }
-    IN_TICK.set(true);
-    // SAFETY: on the owner script thread at the interpreter's native call.
-    unsafe { tick() };
-    IN_TICK.set(false);
+    // One tick at a time: the title's script threads run side by side.
+    if BUSY.swap(true, Ordering::Acquire) {
+        return;
+    }
+    let home = home && LAST_FRAME.swap(frame, Ordering::Relaxed) != frame;
+    let any = any_due && LAST_FRAME_ANY.swap(frame, Ordering::Relaxed) != frame;
+    if home || any {
+        IN_TICK.set(true);
+        // SAFETY: on a script thread with a handler object, at the interpreter's native call.
+        unsafe { tick(frame, home, any) };
+        IN_TICK.set(false);
+    }
+    BUSY.store(false, Ordering::Release);
+}
+
+/// Whether plugin scripts that may change thread follow the handler from thread to thread
+/// (`LARP_SHVI_FOLLOW`, on unless `0`). The title runs its scripts on a set of worker threads and
+/// a script with a handler object comes by a given one on only some frames (2026-12-08: the first
+/// one found had one on 4-8 frames a second, the best on 18 of its 20, and that changed as the
+/// game went on): tied to one thread, plugins ran that seldom. A plugin's fiber resumes on
+/// whichever thread comes by first each frame with a handler, unless it must stay on its thread
+/// (see [`portable`]); those keep to one thread ([`is_owner`]).
+fn follow_handler() -> bool {
+    follow_mode() != Follow::Off
+}
+
+/// `LARP_SHVI_FOLLOW`: `0` or unset, plugins keep to their thread; `1`, portable ones run under any handler;
+/// `script`, under the one title script their home ticks came under, on whichever thread runs it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Follow {
+    Off,
+    Handler,
+    Script,
+}
+
+fn follow_mode() -> Follow {
+    static MODE: OnceLock<Follow> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        // Off unless asked. Under any handler (`1`) vimp saw its own replica peds as gone and spawned them again
+        // and again (2026-12-08 07:04, play-20261208-020228.log); tied to one thread its ticks all came under one
+        // title script (07:31, play-20261208-022357.log), so `script` follows that script instead.
+        let mode = match std::env::var("LARP_SHVI_FOLLOW").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+            Ok("1") | Ok("handler") => Follow::Handler,
+            Ok("script") => Follow::Script,
+            _ => Follow::Off,
+        };
+        tracing::info!(?mode, "shvi: plugin scripts and the title's script threads (LARP_SHVI_FOLLOW)");
+        mode
+    })
+}
+
+/// Whether a plugin script registered by `module` may resume on another thread: a module of its
+/// own that is not Script Hook VI .NET (its runtime is bound to its thread), and following is on.
+fn portable(module: usize) -> bool {
+    static SEEN: Mutex<Vec<(usize, bool)>> = Mutex::new(Vec::new());
+    if !follow_handler() {
+        return false;
+    }
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, p)) = seen.iter().find(|(m, _)| *m == module) {
+        return p;
+    }
+    let mut buf = [0u16; 520];
+    // SAFETY: a plain query into our buffer; a value that is no module gives 0.
+    let n = unsafe { windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW(module as _, buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    let name = String::from_utf16_lossy(&buf[..n.min(buf.len())]);
+    let p = n != 0 && !name.to_ascii_lowercase().contains("dotnet");
+    tracing::info!(module = format_args!("{module:#x}"), name = %name, portable = p, "shvi: plugin script: may change thread (portable) or keeps to one");
+    seen.push((module, p));
+    p
+}
+
+/// Whether this is the thread for plugin scripts that keep to one thread: the threads are watched
+/// for a few seconds and it is the one with the most frames with a handler.
+fn is_owner(me: u32) -> bool {
+    let owner = OWNER.load(Ordering::Relaxed);
+    if owner != 0 {
+        return owner == me;
+    }
+    let now = now_ms() + 1;
+    let first = match FIRST_HANDLER_MS.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => now,
+        Err(f) => f,
+    };
+    if now < first + OWNER_WATCH_MS {
+        return false;
+    }
+    let best = THREADS.lock().unwrap_or_else(|e| e.into_inner()).iter().filter(|t| t.3 > 0).max_by_key(|t| t.3).map(|t| (t.0, t.2, t.3));
+    if best.is_some_and(|(id, ..)| id != me) && now < first + 3 * OWNER_WATCH_MS {
+        // Waiting for that thread to come by with a handler.
+        return false;
+    }
+    if OWNER.compare_exchange(0, me, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        tracing::info!(thread = me, watched = ?best, "shvi: plugin scripts that keep to one thread run on this one (the one with the most frames with a handler: id, frames, with a handler)");
+    }
+    OWNER.load(Ordering::Relaxed) == me
 }
 
 // ---------------------------------------------------------------------------------------------

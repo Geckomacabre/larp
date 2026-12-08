@@ -121,6 +121,12 @@ static FIRST: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false),
 static MADE_SAID: AtomicU32 = AtomicU32::new(0);
 static REFUSED_SAID: [AtomicBool; 3] = [AtomicBool::new(false), AtomicBool::new(false), AtomicBool::new(false)];
 static FULL_SAID: AtomicBool = AtomicBool::new(false);
+/// Per kind, a pool's item array found committed and readable whole (start, length): pools are made
+/// at start and never freed, so later listings read its items without a VirtualQuery each (one
+/// per region made a listing of ~250 peds take 15-18 ms, 2026-12-08).
+static ARRAY_OK: [std::sync::Mutex<(usize, usize)>; 3] = [const { std::sync::Mutex::new((0, 0)) }; 3];
+/// When a slow listing was last logged (ms since the first, +1; 0 never).
+static SLOW_SAID_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The global a site names (its rva), when its bytes are this build's.
 fn site_global(image: &[u8], s: &Site) -> Option<usize> {
@@ -183,7 +189,30 @@ pub(super) unsafe fn install(base: usize, size: usize) {
 // Reads, checked
 
 /// The committed, readable region `[start, end)` that holds `at`, if any.
+/// Regions found committed and readable, kept a few seconds: a listing walks hundreds of items in
+/// a few regions, and a VirtualQuery for each took a listing of ~250 peds to 15 ms (2026-12-08).
+static REGIONS: std::sync::Mutex<(Option<std::time::Instant>, Vec<(usize, usize)>)> = std::sync::Mutex::new((None, Vec::new()));
+
+/// [`region_uncached`], from [`REGIONS`] when it holds `at`.
 fn region(at: usize) -> Option<(usize, usize)> {
+    {
+        let mut c = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+        if c.0.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(5)) {
+            *c = (Some(std::time::Instant::now()), Vec::new());
+        }
+        if let Some(r) = c.1.iter().find(|(s, e)| *s <= at && at < *e) {
+            return Some(*r);
+        }
+    }
+    let r = region_uncached(at)?;
+    let mut c = REGIONS.lock().unwrap_or_else(|e| e.into_inner());
+    if c.1.len() < 256 {
+        c.1.push(r);
+    }
+    Some(r)
+}
+
+fn region_uncached(at: usize) -> Option<(usize, usize)> {
     // SAFETY: plain query of a zeroed structure.
     let mut m: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
     // SAFETY: as above.
@@ -312,6 +341,7 @@ fn ref_pool() -> Option<(u32, u32)> {
 /// # Safety
 /// On the script thread during a plugin's tick (natives allowed); `install` ran.
 pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
+    let started = std::time::Instant::now();
     let Some(global) = GLOBALS.get(kind as usize).map(|g| g.load(Ordering::Relaxed)).filter(|g| *g != 0) else {
         return Walk::Unsupported;
     };
@@ -336,7 +366,15 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
     let (lo, hi) = (BASE.load(Ordering::Relaxed), BASE.load(Ordering::Relaxed) + SIZE.load(Ordering::Relaxed));
     // The item's first qword readable (the last region found kept: items share a few), then a vtable
     // in the image.
-    let known = std::cell::Cell::new((0usize, 0usize));
+    let span = h.stride.saturating_mul(h.capacity as usize);
+    let whole = {
+        let mut ok = ARRAY_OK[(kind as usize).min(2)].lock().unwrap_or_else(|e| e.into_inner());
+        if *ok != (h.items, span) && span != 0 && readable(h.items, span) {
+            *ok = (h.items, span);
+        }
+        *ok == (h.items, span)
+    };
+    let known = std::cell::Cell::new(if whole { (h.items, h.items + span) } else { (0usize, 0usize) });
     let in_image = |item: usize| {
         let (start, end) = known.get();
         if !(start <= item && item + 8 <= end) {
@@ -349,6 +387,15 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
         (lo..hi).contains(&vt)
     };
     let (items, live) = live_items(&h, out.len(), &in_image);
+    let walked = started.elapsed();
+    // The reference pool, checked readable once for this listing (a VirtualQuery per entity
+    // without a reference made a listing of ~600 take 65-70 ms, 2026-12-08); its counts are read
+    // again for each new reference.
+    let refs_at = {
+        let g = REFS.load(Ordering::Relaxed);
+        if g == 0 { None } else { Some(rd64(g) as usize).filter(|p| readable(*p, 0x14)) }
+    };
+    let refs_now = || refs_at.map(|p| (rd32(p + 12), rd32(p + 16))).filter(|(cap, used)| *cap != 0 && used <= cap);
     // SAFETY: this build's maker (bytes checked at install), as every script command calls it.
     let make: extern "system" fn(usize, *mut u64, i32) = unsafe { std::mem::transmute(maker) };
     let (mut made, mut left) = (0usize, 0usize);
@@ -360,7 +407,7 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
         if slot[0] != 0 {
             continue;
         }
-        match ref_pool() {
+        match refs_now() {
             Some((cap, used)) if may_make(kind, cap, used) => {
                 *slot = [0, 0];
                 make(item, slot.as_mut_ptr(), 2);
@@ -377,6 +424,24 @@ pub(super) unsafe fn world_get_all(kind: u32, out: &mut [[u64; 2]]) -> Walk {
         *slot = [0, 0];
     }
     // The first walk that lists, what it found: the evidence the walk reads the pool right.
+    let took = started.elapsed();
+    if !out.is_empty() && took.as_micros() > 5_000 {
+        static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now = T0.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64 + 1;
+        let last = SLOW_SAID_MS.load(Ordering::Relaxed);
+        if last == 0 || now >= last + 10_000 {
+            SLOW_SAID_MS.store(now, Ordering::Relaxed);
+            tracing::info!(
+                kind,
+                live,
+                listed = items.len(),
+                made,
+                took_ms = took.as_secs_f32() * 1000.0,
+                walk_ms = walked.as_secs_f32() * 1000.0,
+                "shvi: world_get_all was slow (walk = the pool and the item checks, the rest = references)"
+            );
+        }
+    }
     if !out.is_empty() && !FIRST[kind as usize].swap(true, Ordering::Relaxed) {
         let null = out.iter().take(live).filter(|r| **r == [0, 0]).count();
         tracing::info!(

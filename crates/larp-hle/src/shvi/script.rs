@@ -282,6 +282,17 @@ fn tls_block() -> usize {
     if array == 0 { 0 } else { read::<usize>(array + index as usize * 8) }
 }
 
+/// The script thread running on this OS thread now and its id (`+0x348`), (0, 0) if none: for the tick stats, to
+/// see whether plugin ticks always come under the same script (whose handler made their references).
+pub(super) fn current_script() -> (usize, u32) {
+    let block = tls_block();
+    if block == 0 {
+        return (0, 0);
+    }
+    let cur = read::<usize>(block + TLS_SCRIPT_THREAD);
+    if cur < 0x10000 { (0, 0) } else { (cur, read::<u32>(cur + 0x348)) }
+}
+
 /// No script function runs on this OS thread now: the current script thread (if any) is in no
 /// script_call. `thread`, if given, is about to be called and must be in none either.
 fn idle(thread: usize) -> bool {
