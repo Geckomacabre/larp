@@ -3798,23 +3798,129 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 /// in the air.
 type Closed = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>, std::sync::Arc<crate::shadow::Shadow>);
 
-/// A submission's [`Closed`] ranges, from its lists' notes, each once.
-fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
-    let mut out: Vec<Closed> = Vec::new();
-    for list in runs {
-        for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
-            let range = (*address, *address + *len);
-            match out.iter_mut().find(|(c, _, f)| std::sync::Arc::ptr_eq(c, copy) && std::sync::Arc::ptr_eq(f, from)) {
-                Some((_, ranges, _)) => {
+/// Ranges (address, end) grouped by owner: the owners in the order first
+/// met, each with its ranges in the order first met, each range once. What
+/// [`declared_writes`] and [`closed_ranges`] build. Both searched their
+/// output linearly per range (the owner, then the range among its own),
+/// with thousands of shader-write declarations a submission; here each
+/// owner's place and its ranges are hashed. The output is the same as that
+/// search's (`group_ranges_matches_the_linear_search`).
+struct Grouped<K, V> {
+    /// By owner key: its place in `out` and the ranges it has.
+    at: FastMap<K, (usize, FastSet<(usize, usize)>)>,
+    out: Vec<(V, Vec<(usize, usize)>)>,
+}
+
+impl<K: std::hash::Hash + Eq, V> Grouped<K, V> {
+    fn new() -> Self {
+        Grouped { at: FastMap::default(), out: Vec::new() }
+    }
+
+    /// Adds `range` to the owner `key` (`value()` makes the owner's entry
+    /// the first time it is met).
+    fn add(&mut self, key: K, value: impl FnOnce() -> V, range: (usize, usize)) {
+        match self.at.get_mut(&key) {
+            Some((i, seen)) => {
+                if seen.insert(range) {
+                    self.out[*i].1.push(range);
+                }
+            }
+            None => {
+                let mut seen = FastSet::default();
+                seen.insert(range);
+                self.at.insert(key, (self.out.len(), seen));
+                self.out.push((value(), vec![range]));
+            }
+        }
+    }
+
+    fn done(self) -> Vec<(V, Vec<(usize, usize)>)> {
+        self.out
+    }
+}
+
+#[cfg(test)]
+mod grouped_tests {
+    use super::Grouped;
+
+    /// The search [`Grouped`] replaced, as `declared_writes` and
+    /// `closed_ranges` made it: owner found linearly, range found linearly.
+    fn linear(items: &[(u32, (usize, usize))]) -> Vec<(u32, Vec<(usize, usize)>)> {
+        let mut out: Vec<(u32, Vec<(usize, usize)>)> = Vec::new();
+        for &(key, range) in items {
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, ranges)) => {
                     if !ranges.contains(&range) {
                         ranges.push(range);
                     }
                 }
-                None => out.push((copy.clone(), vec![range], from.clone())),
+                None => out.push((key, vec![range])),
             }
         }
+        out
     }
-    out
+
+    fn grouped(items: &[(u32, (usize, usize))]) -> Vec<(u32, Vec<(usize, usize)>)> {
+        let mut g: Grouped<u32, u32> = Grouped::new();
+        for &(key, range) in items {
+            g.add(key, || key, range);
+        }
+        g.done()
+    }
+
+    #[test]
+    fn group_ranges_matches_the_linear_search() {
+        // A small generator: owners and ranges drawn from small sets, so
+        // that both repeat often, in lengths from none to thousands.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |n: u64| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (state >> 33) % n
+        };
+        for case in 0..400 {
+            let len = match case % 4 {
+                0 => next(4),
+                1 => next(64),
+                2 => next(600),
+                _ => next(3000),
+            };
+            let (owners, starts) = (1 + next(40), 1 + next(200));
+            let items: Vec<(u32, (usize, usize))> = (0..len)
+                .map(|_| {
+                    let a = next(starts) as usize * 256;
+                    (next(owners) as u32, (a, a + 1 + next(3) as usize * 512))
+                })
+                .collect();
+            assert_eq!(grouped(&items), linear(&items), "case {case}: {} items", items.len());
+        }
+    }
+
+    #[test]
+    fn owner_value_made_once_at_first_meeting() {
+        let mut made = Vec::new();
+        let mut g: Grouped<u32, u32> = Grouped::new();
+        for (key, range) in [(7, (0, 4)), (3, (8, 9)), (7, (0, 4)), (7, (4, 8)), (3, (0, 4))] {
+            g.add(key, || {
+                made.push(key);
+                key * 10
+            }, range);
+        }
+        assert_eq!(made, vec![7, 3]);
+        assert_eq!(g.done(), vec![(70, vec![(0, 4), (4, 8)]), (30, vec![(8, 9), (0, 4)])]);
+    }
+}
+
+/// A submission's [`Closed`] ranges, from its lists' notes, each once.
+fn closed_ranges(runs: &[&HostList]) -> Vec<Closed> {
+    type Pair = (std::sync::Arc<crate::shadow::Shadow>, std::sync::Arc<crate::shadow::Shadow>);
+    let mut grouped: Grouped<(usize, usize), Pair> = Grouped::new();
+    for list in runs {
+        for (copy, address, len, from) in list.card_closed.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+            let key = (std::sync::Arc::as_ptr(copy) as usize, std::sync::Arc::as_ptr(from) as usize);
+            grouped.add(key, || (copy.clone(), from.clone()), (*address, *address + *len));
+        }
+    }
+    grouped.done().into_iter().map(|((copy, from), ranges)| (copy, ranges, from)).collect()
 }
 
 /// What flights' [`Closed`] ranges add to the line: (address, end) and
@@ -5915,17 +6021,10 @@ fn late_line(frames: f64) {
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
 /// One list's lock at a time: a submission may name a list twice.
 fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
-    let mut back: Vec<Declared> = Vec::new();
+    // By copy ([`Grouped`]): hashed, not searched per step.
+    let mut grouped: Grouped<usize, std::sync::Arc<crate::shadow::Shadow>> = Grouped::new();
     let mut add = |shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize| {
-        let range = (address, address + len);
-        match back.iter_mut().find(|(s, _)| std::sync::Arc::ptr_eq(s, shadow)) {
-            Some((_, ranges)) => {
-                if !ranges.contains(&range) {
-                    ranges.push(range);
-                }
-            }
-            None => back.push((shadow.clone(), vec![range])),
-        }
+        grouped.add(std::sync::Arc::as_ptr(shadow) as usize, || shadow.clone(), (address, address + len));
     };
     for list in runs {
         for step in &list.deferred().copies {
@@ -5938,7 +6037,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
             add(shadow, *address, *len);
         }
     }
-    back
+    grouped.done()
 }
 
 /// After `list` has run: the texels its read-backs copied into host
