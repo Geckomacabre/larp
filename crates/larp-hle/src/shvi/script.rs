@@ -19,7 +19,8 @@
 //! ([`at_script_call`]) takes the return of the next outermost call on the owner thread
 //! ([`callhook::after_stub`]); there ([`after_script_call`]) the request runs, its task is pinned at once,
 //! and the fiber reads the result on its next tick. The thread's state byte, stack top and frame are put
-//! back as they were.
+//! back as they were. The cash calls ([`CASH`]) are the exception: they run at the return of the cheat
+//! program's own menu-tab call on whichever OS thread the title ran it.
 //!
 //! Only these run, in program 0x48391B87 (its code size checked): the ped wrapper (`func_018247`, 13
 //! cells, its 35 bytes checked), the object wrapper (`func_01BE38`, 10 cells) and a vehicle wrapper
@@ -30,7 +31,7 @@
 
 use std::cell::Cell;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use larp_loader::callhook::{self, Regs};
 use windows_sys::Win32::System::Memory::{
@@ -111,8 +112,16 @@ pub const BECOME: u32 = 0xFFFF_FF04;
 /// cheat program's menu-tab handlers (LB or RB pressed): `func_0974F2(cheat, event)` while the cheat entry is off
 /// (func_097399 subscribes it to the tabs at +0x8/+0x10; it unsubscribes itself once both are held with cheats
 /// unlocked), `func_040ADF(cheat, event)` once it is on (func_0984C2, tabs at +0x200/+0x208). It takes the call's first
-/// argument and, once that call has returned, runs the body on the same thread. 0 cells; 1 return (1 ran, 0 no cheat owner). The plugin
-/// presses LB+RB (`pad_press`) just before. Off unless `LARP_SHVI_CASH=1`. See [`cash`].
+/// argument and, once that call has returned, runs the body on the same script thread and OS thread. 0 cells; 1 return
+/// (1 ran, 0 no cheat owner). The plugin presses LB+RB (`pad_press`) just before. Off unless `LARP_SHVI_CASH=1`. See
+/// [`cash`].
+///
+/// The handler is taken on whichever OS thread runs it, not only the plugin owner thread: the title runs its script
+/// threads on a pool of workers, and the cheat program's natives were recorded on five OS threads per session (larp's
+/// native traces of 2026-12-06/07, LARP_NATIVE_TRACE; the owner thread of the 2026-12-06 08:49 session, 8240, was one of
+/// the five). Taking it on the owner thread only worked once and then missed every call (play-20261207-225204.log:
+/// 8 of 8 handler calls on another thread). The game runs its own cheat bodies inside these handlers, on the same
+/// workers, so this is the game's own context for func_040FF1. Off the owner thread only the cash request is run there.
 pub const CASH: u32 = 0xFFFF_FF09;
 /// The cheat program, its code size on this build, and the two functions used, each checked by its first 16 bytes
 /// (from the program's dump, `LARP_SHVI_DIR\dumps\c3607fd5.bin`).
@@ -204,9 +213,16 @@ static NO_PROGRAM_N: AtomicU32 = AtomicU32::new(0);
 /// [`CASH`] allowed (`LARP_SHVI_CASH=1`), and a cash request waits: then only the cheat program's menu-tab call arms.
 static CASH_ON: AtomicBool = AtomicBool::new(false);
 static CASH_WAITING: AtomicBool = AtomicBool::new(false);
-/// Menu-tab calls seen while a cash request waited: on another OS thread, or nested in a running script call.
+/// Menu-tab calls seen while a cash request waited: all, those on an OS thread other than the owner, those nested in a
+/// running script call, those not taken because another thread had already claimed the request, and claimed calls
+/// whose script thread was busy once back.
+static CASH_SEEN_N: AtomicU32 = AtomicU32::new(0);
 static CASH_OTHER_THREAD_N: AtomicU32 = AtomicU32::new(0);
 static CASH_NOT_IDLE_N: AtomicU32 = AtomicU32::new(0);
+static CASH_CLAIMED_N: AtomicU32 = AtomicU32::new(0);
+static CASH_NOT_IDLE_AFTER_N: AtomicU32 = AtomicU32::new(0);
+/// The last request's number (each request has its own, so a late answer never completes a newer request).
+static SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Copy)]
 struct Request {
@@ -220,6 +236,11 @@ struct Request {
     status: i32,
     ret: [u64; 4],
     pin_id: u64,
+    /// This request's number ([`SEQ`]).
+    seq: u64,
+    /// A cash request claimed by a menu-tab call on some OS thread, running there now: it is not dropped at the
+    /// fiber's deadline, and no other thread takes it.
+    running: bool,
 }
 
 /// The one request in flight (fibers take turns).
@@ -233,8 +254,10 @@ thread_local! {
     static ARMED: Cell<bool> = const { Cell::new(false) };
     static SAVED_RET: Cell<u64> = const { Cell::new(0) };
     static SAVED_THREAD: Cell<usize> = const { Cell::new(0) };
-    /// The armed call was the cheat program's menu-tab call: (the program, its first argument: the cheat object).
+    /// The armed call was the cheat program's menu-tab call: (the program, its first argument: the cheat object), and
+    /// the number of the cash request this thread claimed for it (0: none).
     static CASH_AT: Cell<(usize, u64)> = const { Cell::new((0, 0)) };
+    static CASH_SEQ: Cell<u64> = const { Cell::new(0) };
 }
 
 /// Inside a script call of ours on this thread: the title's natives it reaches must not tick plugin
@@ -269,7 +292,8 @@ fn idle(thread: usize) -> bool {
 }
 
 /// Before each of the title's `script_call`s (the entry hook): on the owner thread, while work waits,
-/// an outermost call's return is taken.
+/// an outermost call's return is taken. While a cash request waits, only the cheat program's menu-tab call is taken
+/// instead, on whichever OS thread runs it (see [`CASH`]).
 unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     if WATCH.load(Ordering::Relaxed) {
         // SAFETY: the thunk's saved registers.
@@ -278,38 +302,93 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     if !WORK.load(Ordering::Relaxed) || SERVICING.get() || ARMED.get() {
         return;
     }
-    // A cash request waits: only the cheat program's menu-tab call is taken (its first argument is the cheat object).
-    let anchor = if CASH_WAITING.load(Ordering::Relaxed) {
-        // SAFETY: the thunk's saved registers.
-        match cash_anchor(unsafe { &*regs }) {
-            Some(at) => at,
-            None => return,
-        }
-    } else {
-        (0, 0)
-    };
-    // SAFETY: plain query.
-    if unsafe { GetCurrentThreadId() } != super::OWNER.load(Ordering::Relaxed) {
-        if anchor.0 != 0 {
-            CASH_OTHER_THREAD_N.fetch_add(1, Ordering::Relaxed);
-        }
-        return;
-    }
     // SAFETY: the thunk's saved registers.
     let r = unsafe { &mut *regs };
-    let thread = r.rcx as usize;
-    if thread == 0 || !idle(thread) {
-        if anchor.0 != 0 {
-            CASH_NOT_IDLE_N.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: plain query.
+    let me = unsafe { GetCurrentThreadId() };
+    let owner = me == super::OWNER.load(Ordering::Relaxed);
+    if CASH_WAITING.load(Ordering::Relaxed) {
+        // Only the cheat program's menu-tab call (its first argument is the cheat object), outermost on its thread,
+        // and only by the one thread that claims the request.
+        let Some(anchor) = cash_anchor(r) else { return };
+        let thread = r.rcx as usize;
+        let idle_now = thread != 0 && idle(thread);
+        let seq = if idle_now { claim_cash() } else { 0 };
+        let n = CASH_SEEN_N.fetch_add(1, Ordering::Relaxed);
+        if !owner {
+            CASH_OTHER_THREAD_N.fetch_add(1, Ordering::Relaxed);
         }
+        if !idle_now {
+            CASH_NOT_IDLE_N.fetch_add(1, Ordering::Relaxed);
+        } else if seq == 0 {
+            CASH_CLAIMED_N.fetch_add(1, Ordering::Relaxed);
+        }
+        if n < 32 {
+            tracing::info!(
+                os_thread = me,
+                owner,
+                thread = format_args!("{thread:#x}"),
+                cheat = format_args!("{:#x}", anchor.1),
+                idle = idle_now,
+                taken = seq != 0,
+                "shvi: cash: the cheat program's menu-tab call"
+            );
+        }
+        if seq == 0 {
+            return;
+        }
+        CASH_AT.set(anchor);
+        CASH_SEQ.set(seq);
+        arm(r, thread);
         return;
     }
-    CASH_AT.set(anchor);
+    if !owner {
+        return;
+    }
+    let thread = r.rcx as usize;
+    if thread == 0 || !idle(thread) {
+        return;
+    }
+    arm(r, thread);
+}
+
+/// The call's return goes to the stub ([`after_script_call`]) on this thread.
+fn arm(r: &mut Regs, thread: usize) {
     SAVED_RET.set(r.ret);
     SAVED_THREAD.set(thread);
     ARMED.set(true);
     ARMED_N.fetch_add(1, Ordering::Relaxed);
     r.ret = STUB.load(Ordering::Relaxed) as u64;
+}
+
+/// The waiting cash request, claimed for this thread: its number, 0 if there is none or another thread has it.
+fn claim_cash() -> u64 {
+    let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    match slot.as_mut() {
+        Some(q) if q.offset == CASH && !q.done && !q.running => {
+            q.running = true;
+            q.seq
+        }
+        _ => 0,
+    }
+}
+
+/// The claimed cash request `seq` ends: answered with `result`, or (None) given back to wait for the next call.
+fn finish_cash(seq: u64, result: Option<(i32, [u64; 4], u64)>) {
+    let pending = {
+        let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(q) = slot.as_mut().filter(|q| q.seq == seq) {
+            q.running = false;
+            if let Some((status, ret, pin_id)) = result {
+                q.done = true;
+                q.status = status;
+                q.ret = ret;
+                q.pin_id = pin_id;
+            }
+        }
+        slot.is_some_and(|q| !q.done)
+    };
+    WORK.store(pending || !UNPINS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
 }
 
 /// `script_call(thread, fn*, argc, args*, ...)` about to run one of the cheat program's menu-tab handlers
@@ -416,6 +495,24 @@ unsafe extern "C" fn after_script_call(_rax: u64, slot: *mut u64) {
     unsafe { *slot = SAVED_RET.get() };
     ARMED.set(false);
     let thread = SAVED_THREAD.get();
+    let seq = CASH_SEQ.replace(0);
+    if seq != 0 {
+        // The cheat program's menu-tab call returned on this thread (the owner or another worker): only the cash
+        // request runs here; the pins and other requests stay with the owner thread.
+        let (program, cheat) = CASH_AT.replace((0, 0));
+        let result = if idle(thread) {
+            SERVICING.set(true);
+            // SAFETY: at the outermost return of the engine's own call into the cheat program, on this script thread.
+            let out = unsafe { cash(BASE.load(Ordering::Relaxed), thread, program, cheat) };
+            SERVICING.set(false);
+            Some(out)
+        } else {
+            CASH_NOT_IDLE_AFTER_N.fetch_add(1, Ordering::Relaxed);
+            None
+        };
+        finish_cash(seq, result);
+        return;
+    }
     if idle(thread) {
         SERVICING.set(true);
         // SAFETY: on the owner thread, the borrowed script thread idle.
@@ -436,7 +533,7 @@ unsafe fn service(thread: usize) {
     if let Some(q) = waiting.filter(|q| !q.done) {
         // SAFETY: as above.
         if let Some((status, ret, pin_id)) = unsafe { run(thread, &q) } {
-            if let Some(r) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            if let Some(r) = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|r| r.seq == q.seq) {
                 r.done = true;
                 r.status = status;
                 r.ret = ret;
@@ -486,12 +583,7 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         return Some(unsafe { become_person(base, &q.args) });
     }
     if q.offset == CASH {
-        let (program, cheat) = CASH_AT.replace((0, 0));
-        if program == 0 {
-            return None; // not the menu-tab call's return: keep waiting
-        }
-        // SAFETY: on the owner thread at the outermost return of the engine's own call into the cheat program.
-        return Some(unsafe { cash(base, thread, program, cheat) });
+        return None; // run only at the menu-tab call's return (after_script_call): keep waiting
     }
     let Some(program) = find_program(thread, q.program) else {
         NO_PROGRAM_N.fetch_add(1, Ordering::Relaxed);
@@ -657,8 +749,8 @@ fn readable(at: usize, n: usize) -> bool {
 }
 
 /// [`CASH`]: `func_040FF1(cheat, 1)` on `thread`, right after the engine's own call of the menu-tab handler on it
-/// returned, with the program and the cheat object that call was given. Everything is checked first; nothing is
-/// called if a check fails.
+/// returned (on the OS thread that ran it), with the program and the cheat object that call was given. Everything is
+/// checked first; nothing is called if a check fails.
 unsafe fn cash(base: usize, thread: usize, program: usize, cheat: u64) -> (i32, [u64; 4], u64) {
     let code = read::<usize>(program + PROGRAM_CODE);
     let size = read::<u32>(program + PROGRAM_CODE_SIZE);
@@ -1047,6 +1139,8 @@ pub unsafe extern "C" fn script_call(
         status: NOT_READY,
         ret: [0; 4],
         pin_id: 0,
+        seq: SEQ.fetch_add(1, Ordering::Relaxed) + 1,
+        running: false,
     };
     if argc > 0 {
         // SAFETY: the plugin's argc cells.
@@ -1076,8 +1170,9 @@ pub unsafe extern "C" fn script_call(
     };
     WORK.store(true, Ordering::Relaxed);
     loop {
-        // SAFETY: as above. The request runs (whole) between two ticks of this fiber, never across one
-        // (at_native does not tick while servicing).
+        // SAFETY: as above. On the owner thread the request runs (whole) between two ticks of this fiber, never
+        // across one (at_native does not tick while servicing); a cash request may run on another worker meanwhile,
+        // and is then marked running until it ends.
         unsafe { super::script_wait(0) };
         let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
         if slot.is_some_and(|r| r.done) {
@@ -1093,13 +1188,19 @@ pub unsafe extern "C" fn script_call(
             return r.status;
         }
         if super::now_ms() > deadline {
+            if slot.is_some_and(|r| r.running) {
+                continue; // a script thread runs it now: its answer comes when the call returns
+            }
             *slot = None;
             if offset == CASH {
                 CASH_WAITING.store(false, Ordering::Relaxed);
                 tracing::warn!(
+                    seen = CASH_SEEN_N.load(Ordering::Relaxed),
                     other_thread = CASH_OTHER_THREAD_N.load(Ordering::Relaxed),
                     nested = CASH_NOT_IDLE_N.load(Ordering::Relaxed),
-                    "shvi: cash: the cheat program's menu-tab call (LB+RB) was not taken in time (counts since start: seen on another thread, seen nested)"
+                    claimed_elsewhere = CASH_CLAIMED_N.load(Ordering::Relaxed),
+                    busy_after = CASH_NOT_IDLE_AFTER_N.load(Ordering::Relaxed),
+                    "shvi: cash: the cheat program's menu-tab call (LB+RB) was not taken in time (counts since start)"
                 );
             }
             tracing::warn!(
@@ -1196,6 +1297,38 @@ mod tests {
         assert_eq!(decode(&PED_WRAPPER, 19), 0x517);
         let changed: Vec<usize> = (0..35).filter(|&i| v[i] != PED_WRAPPER[i]).collect();
         assert!(changed.iter().all(|&i| (21..25).contains(&i) || (27..31).contains(&i)), "{changed:?}");
+    }
+
+    /// A cash request is claimed by one thread at a time, given back when its call could not run, and answered only
+    /// under its own number.
+    #[test]
+    fn cash_request_is_claimed_once_and_answered_by_number() {
+        let q = Request {
+            program: NATIVE_PROGRAM,
+            offset: CASH,
+            args: [0; 16],
+            argc: 0,
+            retc: 1,
+            pin: false,
+            done: false,
+            status: NOT_READY,
+            ret: [0; 4],
+            pin_id: 0,
+            seq: 41,
+            running: false,
+        };
+        *REQUEST.lock().unwrap() = Some(q);
+        assert_eq!(claim_cash(), 41);
+        assert_eq!(claim_cash(), 0, "a second handler call (another worker) does not take it");
+        finish_cash(41, None);
+        assert!(REQUEST.lock().unwrap().is_some_and(|r| !r.running && !r.done), "given back to wait");
+        assert_eq!(claim_cash(), 41);
+        finish_cash(40, Some((OK, [1, 0, 0, 0], 0)));
+        assert!(REQUEST.lock().unwrap().is_some_and(|r| r.running && !r.done), "an older number does not answer it");
+        finish_cash(41, Some((OK, [1, 0, 0, 0], 0)));
+        assert!(REQUEST.lock().unwrap().is_some_and(|r| r.done && !r.running && r.ret[0] == 1));
+        *REQUEST.lock().unwrap() = None;
+        WORK.store(false, Ordering::Relaxed);
     }
 
     /// The look wrappers follow the vehicle's, each naming Task<Look> and its appearance native.
