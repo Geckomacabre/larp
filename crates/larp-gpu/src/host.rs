@@ -483,9 +483,20 @@ pub(crate) fn finished() -> u64 {
     FINISHED.load(Ordering::Acquire)
 }
 
-/// The number of the last submission started.
+/// The number of the last submission started; with the submit thread
+/// (`crate::submitthread`), plus the jobs given to it and not done, each of
+/// which may start one: an upper bound, so what waits for every submission
+/// running now to finish waits for those too.
 pub(crate) fn started() -> u64 {
-    STARTED.load(Ordering::Acquire)
+    started_bound()
+}
+
+/// [`STARTED`] plus the submit thread's pending jobs. The jobs are counted
+/// first: a job bumps [`STARTED`] before it counts as done, so one that
+/// finishes between the two reads is in the second.
+fn started_bound() -> u64 {
+    let queued = crate::submitthread::pending();
+    STARTED.load(Ordering::Acquire) + queued
 }
 
 /// `LARP_NOTE_BUFFERS=1`: whether host objects of 1 MiB or more are
@@ -756,7 +767,8 @@ pub(crate) fn shown_after_let_go(texture: &ID3D12Resource, slot: u32, by: &str) 
 /// Drops `object` once every submission running now has finished: at once
 /// if none is.
 pub(crate) fn retire<T: 'static>(object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    // (With the submit thread: a list given to it may name the object.)
+    let started = started_bound();
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -780,7 +792,7 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
-    let started = STARTED.load(Ordering::Acquire);
+    let started = started_bound();
     if started <= FINISHED.load(Ordering::Acquire) {
         RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
         drop(object);
@@ -1543,6 +1555,7 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    crate::submitthread::say_switches();
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -5117,6 +5130,20 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
+    // With the submit thread: behind the submissions given to it before
+    // the signal, which are not in the line yet.
+    if crate::submitthread::signal_behind(fence, value) {
+        return true;
+    }
+    late_signal_now(fence, value)
+}
+
+/// [`late_signal`] against the line as it is (the submit thread's own,
+/// once what came before the signal is in the line).
+pub(crate) fn late_signal_now(fence: usize, value: u64) -> bool {
+    if !late() {
+        return false;
+    }
     let mut line = line();
     if line.line.is_empty() && !line.settling {
         return false;
@@ -5210,6 +5237,14 @@ pub(crate) fn settle_now(why: usize) {
 /// [`settle_now`] for a fence the title blocks on.
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Has the helper thread look at what queues hold ([`late_helper`]): for
+/// the submit thread, after each job (it never takes the queues' release
+/// lock itself, which a drain may hold).
+pub(crate) fn poke_helper() {
+    line().poke = true;
+    LINE_MOVED.notify_one();
 }
 
 /// Since the last frame-rate line, with [`late`]: the most host lists
@@ -5457,6 +5492,7 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    crate::submitthread::line(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::debug!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles, {:.1} ms waiting for the card in them; \
@@ -8349,6 +8385,8 @@ impl Host {
     /// Runs closed lists and waits for them, and with [`late`] for
     /// everything sent to the card before them, which is settled first.
     pub(crate) fn execute(&self, runs: &[&HostList]) {
+        // Behind what was given to the submit thread before it.
+        crate::submitthread::drain(crate::submitthread::Drain::Sync);
         let _ = self.submit(runs, false, false, crate::queues::GRAPHICS, [0; 2]);
     }
 
@@ -8711,6 +8749,15 @@ impl Host {
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
     pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+        // `LARP_SUBMIT_THREAD=1`: prepared and sent on the submit thread,
+        // in the order given; the caller returns now.
+        if let Err((lists, order)) = crate::submitthread::run(lists, order, queue, after) {
+            self.execute_late_now(lists, order, queue, after);
+        }
+    }
+
+    /// [`Host::execute_late`] on the calling thread.
+    pub(crate) fn execute_late_now(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;

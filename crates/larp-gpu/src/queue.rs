@@ -322,10 +322,12 @@ fn hold(this: This, what: impl FnOnce() -> Held) -> bool {
     true
 }
 
-fn drain_held(all: bool) {
+/// Whether it moved anything.
+fn drain_held(all: bool) -> bool {
     // Whether a queue is left standing at a memory value: the last pass
     // over the queues says (it moves nothing).
     let mut at_value;
+    let mut moved_any = false;
     loop {
         at_value = false;
         let queues = lock(&WAITING).clone();
@@ -458,8 +460,10 @@ fn drain_held(all: bool) {
         if !moved {
             break;
         }
+        moved_any = true;
     }
     stands_at_value(at_value);
+    moved_any
 }
 
 /// Runs what waiting queues hold as far as their fences have been reached
@@ -512,7 +516,20 @@ fn release_held_at_present(late: bool) {
     let _zones = crate::submitzones::enter(crate::submitzones::Place::Release);
     let guard = releasing(Releaser::Present);
     RECHECK.store(false, Ordering::SeqCst);
-    if late {
+    if late && crate::submitthread::on() {
+        // With the submit thread: what a pass releases is only given to
+        // it, and a value wait met by a bottom-of-pipe write of a flight
+        // is seen only once that flight is in the line ([`value_met`]).
+        // So each pass waits for the thread first, until a pass moves
+        // nothing; only then are waits passed unmet. (The thread never
+        // takes `RELEASING`.)
+        loop {
+            crate::submitthread::drain(crate::submitthread::Drain::Present);
+            if !drain_held(false) {
+                break;
+            }
+        }
+    } else if late {
         drain_held(false);
     }
     drain_held(true);
@@ -1006,7 +1023,12 @@ extern "system" fn present(
     // run's log shows when it happens: "a wait for a memory value was not
     // met at a present" (each wait passed so, the first 16) and "a queue
     // still held a submission at a present" (once).
+    // With the submit thread: the submissions given to it before the
+    // present are in the line before what queues hold is looked at, and
+    // the forced runs too before the present's own copy goes behind them.
+    crate::submitthread::drain(crate::submitthread::Drain::Present);
     release_held_at_present(crate::host::late());
+    crate::submitthread::drain(crate::submitthread::Drain::Present);
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     if cfg!(feature = "diagnostics") && frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

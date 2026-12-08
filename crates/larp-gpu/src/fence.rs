@@ -95,6 +95,9 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
         // settled, which sets it.
         if crate::host::late() {
             drop(waiters);
+            // What was given to the submit thread first: the signal may be
+            // behind it, not in the line yet.
+            crate::submitthread::drain(crate::submitthread::Drain::Fence);
             crate::host::settle_for_fence();
             if fence.value.load(Ordering::Acquire) >= value {
                 return S_OK;
