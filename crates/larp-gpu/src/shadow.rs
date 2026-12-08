@@ -3566,6 +3566,8 @@ pub(crate) struct OwnedSend {
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
+    /// When it was queued (`crate::submitthread::stamp`).
+    stamp: u64,
 }
 
 impl OwnedSend {
@@ -3739,7 +3741,7 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena, stamp: crate::submitthread::stamp() });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -3756,8 +3758,13 @@ pub(crate) fn owned_sends_waiting() -> bool {
 /// finished.
 pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let mut s = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    OWNED_WAITING.store(false, Ordering::Release);
-    let sends = std::mem::take(&mut s.sends);
+    // With the submit thread: those queued before the call of the
+    // submission being prepared (`crate::submitthread::sends_before`); bytes
+    // a write lock closed after the call returned go ahead of the next one.
+    let before = crate::submitthread::sends_before();
+    let n = s.sends.iter().take_while(|send| send.stamp < before).count();
+    let sends: Vec<OwnedSend> = s.sends.drain(..n).collect();
+    OWNED_WAITING.store(!s.sends.is_empty(), Ordering::Release);
     for send in &sends {
         s.staging.taken(send.arena, number);
     }

@@ -42,6 +42,8 @@ pub(crate) enum Job {
         /// (`crate::heapfeed::announced`): the submission sends those
         /// only.
         fed: u64,
+        /// Its number ([`EPOCH`]): it sends what was queued before it.
+        epoch: u64,
     },
     /// A title fence signal behind what was given before it: set behind
     /// the flights (`crate::host::late_signal_now`) or at once.
@@ -179,6 +181,34 @@ impl<T> Fifo<T> {
 
 static FIFO: Fifo<Sent> = Fifo::new();
 
+/// Title submissions given to the thread so far: the stamp of what the
+/// title's events queue for a submission ([`stamp`]).
+static EPOCH: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The submission this thread prepares sends what was queued with a
+    /// stamp below this ([`sends_before`]); `u64::MAX`: everything.
+    static BEFORE: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// The stamp of something queued now for the next submission's sends (the
+/// texture events' uploads and slots, buffer objects' bytes, tile unmaps):
+/// the number of title submissions given to the thread so far. Taken under
+/// the lock of the queue it goes into, so stamps rise along each queue.
+pub(crate) fn stamp() -> u64 {
+    EPOCH.load(Ordering::Acquire)
+}
+
+/// What the submission this thread prepares sends of such a queue: the
+/// entries whose stamp is below this. On the submit thread, the number of
+/// its job, so what the title queued after its call returned stays for the
+/// next submission, as when the call prepared the submission itself.
+/// Elsewhere (a synchronous submission, the present's copy, the switch
+/// off) `u64::MAX`: everything.
+pub(crate) fn sends_before() -> u64 {
+    BEFORE.with(|b| b.get())
+}
+
 thread_local! {
     /// This thread is the submit thread.
     static HERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -261,7 +291,8 @@ pub(crate) fn run(
     start();
     let sums = crate::host::submit_check().then(|| crate::host::source_sums(&lists, &order, !FIFO.idle()));
     let fed = crate::heapfeed::announced();
-    FIFO.push(Sent(Job::Run { lists, order, queue, after, sums, fed }));
+    let epoch = EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
+    FIFO.push(Sent(Job::Run { lists, order, queue, after, sums, fed, epoch }));
     Ok(())
 }
 
@@ -317,15 +348,17 @@ fn worker() {
         };
         let began = std::time::Instant::now();
         match job {
-            Job::Run { lists, order, queue, after, sums, fed } => {
+            Job::Run { lists, order, queue, after, sums, fed, epoch } => {
                 let _zone = larp_tracy::zone!("submit thread: a title submission");
                 if let Some(sums) = &sums {
                     crate::host::source_check(sums);
                 }
+                BEFORE.with(|b| b.set(epoch));
                 match crate::host::host() {
                     Some(host) => crate::heapfeed::sends_up_to(fed, || host.execute_late_now(lists, order, queue, after)),
                     None => crate::list::recycle(lists, &order),
                 }
+                BEFORE.with(|b| b.set(u64::MAX));
                 STATS[RUNS].fetch_add(1, Ordering::Relaxed);
             }
             Job::Signal { fence, value } => {

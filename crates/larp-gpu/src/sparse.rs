@@ -166,7 +166,10 @@ struct Registry {
     next: u64,
     to_map: BTreeSet<(u64, u32)>,
     idle: VecDeque<(u64, u64, u32)>,
-    dead: Vec<u64>,
+    /// With when each ended (`crate::submitthread::stamp`): a submission
+    /// prepared on the submit thread unmaps only those that ended before
+    /// its call.
+    dead: Vec<(u64, u64)>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -388,7 +391,7 @@ impl Drop for Sparse {
                 r.buffers.remove(&self.id).map(|e| e.resource)
             } else {
                 entry.dead = true;
-                r.dead.push(self.id);
+                r.dead.push((self.id, crate::submitthread::stamp()));
                 PENDING.store(true, Ordering::Release);
                 None
             }
@@ -500,7 +503,12 @@ pub(crate) fn send(host: &crate::host::Host) {
             UNMAPS[class].fetch_add(1, Ordering::Relaxed);
             HELD[class].fetch_sub(e.chunk, Ordering::Relaxed);
         }
-        for id in std::mem::take(dead) {
+        // With the submit thread: the buffers that ended before the call of
+        // the submission being prepared; one ended after it returned is
+        // unmapped ahead of the next, as when the call prepared its own.
+        let before = crate::submitthread::sends_before();
+        let ended_before = dead.iter().take_while(|d| d.1 < before).count();
+        for (id, _) in dead.drain(..ended_before).collect::<Vec<_>>() {
             let Some(e) = buffers.remove(&id) else { continue };
             let (tiles, class) = ((e.chunk / TILE) as u32, e.class as usize);
             for (c, k) in e.chunks {

@@ -796,6 +796,8 @@ fn with_registry<R>(f: impl FnOnce(&mut Registry) -> R) -> R {
 /// An upload waiting for a drain.
 struct Pending {
     late: Arc<Late>,
+    /// When it was queued (`crate::submitthread::stamp`).
+    stamp: u64,
     /// The frame its event came in.
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     frame: u64,
@@ -990,11 +992,12 @@ struct Arena {
 #[derive(Default)]
 struct Queue {
     uploads: Vec<Pending>,
-    /// Title slots the events wrote, to make at the drain.
-    mirrors: Vec<u64>,
+    /// Title slots the events wrote, to make at the drain, with when they
+    /// were queued (`crate::submitthread::stamp`, as for the others).
+    mirrors: Vec<(u64, u64)>,
     /// Title slots to make null at the drain if their host slot still shows
     /// that texture (its memory was released).
-    unbind: Vec<(u64, Arc<Hosted>)>,
+    unbind: Vec<(u64, Arc<Hosted>, u64)>,
     /// Upload bytes waiting.
     bytes: u64,
     arena: Option<Arena>,
@@ -1415,7 +1418,7 @@ pub(crate) fn placed(view: &View) {
         // Under the registry's lock: the queue's order is the registry's.
         hosted.queued.fetch_add(1, Relaxed);
         let late = Late::new(hosted, shape, address);
-        with_queue(|q| q.uploads.push(Pending { late: late.clone(), frame }));
+        with_queue(|q| q.uploads.push(Pending { late: late.clone(), stamp: crate::submitthread::stamp(), frame }));
         let _zone = larp_tracy::zone!("texture events: the placement handed to the reader");
         send_late(&late);
     });
@@ -1439,7 +1442,7 @@ pub(crate) fn slot_writing(handle: u64, key: u64) {
 /// The record of an event was written at `handle` ([`slot_writing`]): its
 /// slot is made at the next drain, after the event's copy.
 pub(crate) fn slot_written(handle: u64) {
-    with_queue(|q| q.mirrors.push(handle));
+    with_queue(|q| q.mirrors.push((handle, crate::submitthread::stamp())));
 }
 
 /// A placed texture view the registry leaves at its 0x230 call, because a
@@ -2364,7 +2367,7 @@ pub(crate) fn slot_freed(handle: u64) {
         r.forget_slot(handle);
         // (One released before is with the drain or lingers already.)
         if let Some(hosted) = &shows {
-            with_queue(|q| q.unbind.push((handle, hosted.clone())));
+            with_queue(|q| q.unbind.push((handle, hosted.clone(), crate::submitthread::stamp())));
         }
         let showed = shows.or(lingering);
         // Under the registry's lock: a making judges the slot under it too.
@@ -2650,7 +2653,8 @@ fn release(start: u64, len: u64, why: usize) -> u64 {
                 add(DROPPED, 1);
             }
             q.bytes = q.bytes.saturating_sub(freed);
-            q.unbind.extend(unbind);
+            let stamp = crate::submitthread::stamp();
+            q.unbind.extend(unbind.into_iter().map(|(handle, hosted)| (handle, hosted, stamp)));
         });
         gone.len() as u64
     })
@@ -2687,6 +2691,7 @@ pub(crate) fn ours(at: usize, len: usize) {
                     // (Read at the drain, after the write.)
                     q.uploads.push(Pending {
                         late: Late::new(e.hosted.clone(), e.shape.clone(), a),
+                        stamp: crate::submitthread::stamp(),
                         frame: crate::frame::current(),
                     });
                 }
@@ -2729,6 +2734,8 @@ pub(crate) struct ObjectUpload {
     /// in it.
     pub(crate) buffer: ID3D12Resource,
     pub(crate) copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    /// When it was queued (`crate::submitthread::stamp`).
+    stamp: u64,
 }
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for ObjectUpload {}
@@ -3329,7 +3336,7 @@ fn feed_made(
             add(counts.bytes + kind, f.total);
             // Queued before the host copy is said fed: a list that finds it
             // fed is submitted after this upload's drain.
-            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies }));
+            with_queue(|q| q.objects.push(ObjectUpload { host: host.clone(), buffer, copies, stamp: crate::submitthread::stamp() }));
             fed.push((resource, host));
         }
     });
@@ -3564,7 +3571,13 @@ fn fed_check(resource: crate::object::This) {
 /// texture from the layouts the lists submitted so far left it in and
 /// back).
 pub(crate) fn take_objects() -> Vec<ObjectUpload> {
-    with_queue(|q| std::mem::take(&mut q.objects))
+    // With the submit thread: those queued before the call of the
+    // submission being prepared (`crate::submitthread::sends_before`).
+    let before = crate::submitthread::sends_before();
+    with_queue(|q| {
+        let n = q.objects.iter().take_while(|o| o.stamp < before).count();
+        q.objects.drain(..n).collect()
+    })
 }
 
 /// An upload a drain records.
@@ -3633,23 +3646,40 @@ pub(crate) fn take() -> Option<Drained> {
     // Every upload that waits has its bytes before it leaves the queue,
     // where a release of its memory still finds it: the drain reads those
     // the texture thread has not reached, and waits for the one it is in.
+    //
+    // With the submit thread, only what was queued before the call of the
+    // submission being prepared (`crate::submitthread::sends_before`): what
+    // the title's events queued after its call returned goes ahead of the
+    // next submission, as when the call prepared its submission itself
+    // (a slot made null for released memory, or made anew, ahead of lists
+    // that still read it as it was).
+    let before = crate::submitthread::sends_before();
     let (pending, mirrors, unbind) = loop {
         let unread: Vec<Arc<Late>> = with_queue(|q| {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
-            q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
+            q.uploads.iter().take_while(|p| p.stamp < before).filter(unread).map(|p| p.late.clone()).collect()
         });
         for late in &unread {
             read_late(late, true);
         }
         let taken = with_queue(|q| {
-            if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
+            let uploads = q.uploads.iter().take_while(|p| p.stamp < before).count();
+            if q.uploads[..uploads].iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
             }
-            if q.uploads.is_empty() && q.mirrors.is_empty() && q.unbind.is_empty() {
+            let mirrors = q.mirrors.iter().take_while(|m| m.1 < before).count();
+            let unbind = q.unbind.iter().take_while(|u| u.2 < before).count();
+            if uploads == 0 && mirrors == 0 && unbind == 0 {
                 return Some(None);
             }
-            q.bytes = 0;
-            Some(Some((std::mem::take(&mut q.uploads), std::mem::take(&mut q.mirrors), std::mem::take(&mut q.unbind))))
+            if uploads == q.uploads.len() {
+                q.bytes = 0;
+            }
+            Some(Some((
+                q.uploads.drain(..uploads).collect::<Vec<_>>(),
+                q.mirrors.drain(..mirrors).map(|(handle, _)| handle).collect::<Vec<_>>(),
+                q.unbind.drain(..unbind).map(|(handle, hosted, _)| (handle, hosted)).collect::<Vec<_>>(),
+            )))
         });
         match taken {
             Some(taken) => break taken?,
