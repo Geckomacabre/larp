@@ -1,6 +1,8 @@
 //! Ported from Darner (crates/darner-loader/src/callhook.rs, GPL-3.0, TrustNo1,
 //! git.gtahub.st/trustno1/Darner, release v2026.12.04.01) for the native mouse camera
-//! (`larp_hle::mousehook`). Unchanged but for this note.
+//! (`larp_hle::mousehook`). Unchanged but for this note, [`saved_xmm_f32`] (from
+//! Manual 6's copy of the same hooks, github.com/jackonick/Manual-6, GPL-3.0-or-later, for
+//! `larp_hle::manual_gearbox`) and [`detour_entry`] (`larp_hle::loosefiles`).
 //!
 //! Small hooks in the title's code: a `call rel32` redirected to a thunk
 //! (call-site redirect), or a function entry turned into a jump to one
@@ -49,6 +51,20 @@ pub type Before = unsafe extern "C" fn(*mut Regs);
 /// Called when a function whose return an [`after_stub`] took returns:
 /// its `rax`, and the slot to write the real return address into.
 pub type After = unsafe extern "C" fn(u64, *mut u64);
+
+/// The low 32-bit float of xmm`n` (0 to 5) as the [`before_thunk`] saved
+/// it for the hooked code: the thunk stores xmm0-5 at `rsp+0x20+0x10*n`
+/// and hands the routine `rsp+0x88`, so xmm`n` sits at `regs-0x68+0x10*n`.
+/// A float argument of the hooked function (the Windows x64 convention puts
+/// the first four in xmm0-3).
+///
+/// # Safety
+/// `regs` is the pointer a [`Before`] routine was given, during that call.
+pub unsafe fn saved_xmm_f32(regs: *const Regs, n: usize) -> f32 {
+    assert!(n < 6, "the thunk saves xmm0-5 only");
+    // SAFETY: the caller's promise: the thunk's save area below `regs`.
+    unsafe { ((regs as *const u8).sub(0x68).add(0x10 * n) as *const f32).read_unaligned() }
+}
 
 /// Whether `code` (5 bytes at address `site`) is `call target`.
 pub fn is_call_to(code: &[u8], site: usize, target: usize) -> bool {
@@ -201,6 +217,42 @@ pub unsafe fn patch_bytes(at: usize, expected: &[u8], new: &[u8]) -> Result<()> 
     unsafe { write_code(at, new) }
 }
 
+/// `jmp [rip+0]` and the absolute address `to`: 14 bytes, reaching anywhere.
+fn abs_jump(to: usize) -> Vec<u8> {
+    let mut c = vec![0xFF, 0x25, 0, 0, 0, 0];
+    c.extend((to as u64).to_le_bytes());
+    c
+}
+
+/// Replaces the function at `entry`, whose first bytes must be `prologue`
+/// (whole instructions, position independent, at least 14 bytes), with a
+/// jump to `detour` (an `extern "C"` function of ours with the same
+/// signature). Returns the address of a copy of the prologue followed by a
+/// jump to `entry + prologue.len()`: the original, for `detour` to call.
+/// Refuses (and changes nothing) if the bytes differ.
+///
+/// # Safety
+/// `entry` is mapped title code that no thread runs yet, and no code jumps
+/// into the middle of the prologue.
+pub unsafe fn detour_entry(entry: usize, prologue: &[u8], detour: usize) -> Result<usize> {
+    if prologue.len() < 14 {
+        bail!("a prologue of {} bytes has no room for an absolute jump", prologue.len());
+    }
+    // SAFETY: the caller's mapped code.
+    let found = unsafe { std::slice::from_raw_parts(entry as *const u8, prologue.len()) };
+    if found != prologue {
+        bail!("bytes at {entry:#x} are {found:02x?}, expected {prologue:02x?}");
+    }
+    let mut original = prologue.to_vec();
+    original.extend(abs_jump(entry + prologue.len()));
+    let original = place(entry, &original)?;
+    let mut jump = abs_jump(detour);
+    jump.resize(prologue.len(), 0x90);
+    // SAFETY: the caller's promise.
+    unsafe { write_code(entry, &jump) }?;
+    Ok(original)
+}
+
 /// The address of a stub that calls `after` (see the module); one per
 /// routine, made once.
 pub fn after_stub(after: After) -> Result<usize> {
@@ -340,5 +392,65 @@ mod tests {
         let back = RETURNED.lock().unwrap().clone();
         assert_eq!(back.iter().map(|b| b.0).collect::<Vec<_>>(), [42, 15]);
         assert_eq!(back[0].1, seen[0].ret);
+    }
+
+    static FLOATS: Mutex<Vec<[f32; 4]>> = Mutex::new(Vec::new());
+
+    unsafe extern "C" fn floats(regs: *mut Regs) {
+        // SAFETY: called by the thunk with its saved registers.
+        let got = unsafe { [0, 1, 2, 3].map(|n| saved_xmm_f32(regs, n)) };
+        FLOATS.lock().unwrap().push(got);
+    }
+
+    #[test]
+    fn an_entry_hook_reads_float_arguments() {
+        // push rsi; push rdi; push rbx; sub rsp,0x20 | vaddss xmm0,xmm1,xmm2 |
+        // add rsp,0x20; pop rbx; pop rdi; pop rsi; ret
+        let prologue = [0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20];
+        let mut code = prologue.to_vec();
+        code.extend([0xC5, 0xF2, 0x58, 0xC2, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let entry = code_page(floats as *const () as usize, &code);
+        // SAFETY: our page, not running.
+        unsafe { hook_entry(entry, &prologue, floats) }.unwrap();
+        // SAFETY: our executable page with that Win64 routine.
+        let f: extern "C" fn(u64, f32, f32, f32) -> f32 = unsafe { std::mem::transmute(entry) };
+        FLOATS.lock().unwrap().clear();
+        assert_eq!(f(9, 1.5, 2.25, -4.0), 3.75);
+        let got = FLOATS.lock().unwrap().clone();
+        assert_eq!(&got[0][1..], &[1.5, 2.25, -4.0]);
+    }
+
+    static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn doubled_sum(a: u64, b: u64) -> u64 {
+        // SAFETY: the original the detour was given, the same signature.
+        let original: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(ORIGINAL.load(Ordering::Relaxed)) };
+        if a == 0 { 99 } else { 2 * original(a, b) }
+    }
+
+    #[test]
+    fn a_detoured_entry_runs_ours_which_may_call_the_original() {
+        // push rsi; push rdi; push rbx; push rbp; push r12; push r13; sub rsp,0x28 (14 bytes) |
+        // lea rax,[rcx+rdx] | add rsp,0x28; pop r13; pop r12; pop rbp; pop rbx; pop rdi; pop rsi; ret
+        let prologue = [0x56, 0x57, 0x53, 0x55, 0x41, 0x54, 0x41, 0x55, 0x48, 0x83, 0xEC, 0x28, 0x90, 0x90];
+        let mut code = prologue.to_vec();
+        code.extend([0x48, 0x8D, 0x04, 0x11, 0x48, 0x83, 0xC4, 0x28, 0x41, 0x5D, 0x41, 0x5C, 0x5D, 0x5B, 0x5F, 0x5E, 0xC3]);
+        let entry = code_page(doubled_sum as *const () as usize, &code);
+        let mut wrong = prologue;
+        wrong[0] = 0x55;
+        // SAFETY: our page, not running.
+        assert!(unsafe { detour_entry(entry, &wrong, doubled_sum as *const () as usize) }.is_err());
+        // SAFETY: as above: refused, so the bytes are as they were.
+        assert_eq!(unsafe { std::slice::from_raw_parts(entry as *const u8, 14) }, &prologue);
+        // SAFETY: our page, not running.
+        let original = unsafe { detour_entry(entry, &prologue, doubled_sum as *const () as usize) }.unwrap();
+        ORIGINAL.store(original, Ordering::Relaxed);
+        // SAFETY: our executable page with that two-argument Win64 routine.
+        let f: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(entry) };
+        assert_eq!(f(40, 2), 84);
+        assert_eq!(f(0, 2), 99);
+        // SAFETY: as above.
+        let o: extern "C" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(original) };
+        assert_eq!(o(40, 2), 42);
     }
 }

@@ -107,6 +107,8 @@ Features ported from **Darner** (`GPL-3.0-or-later`) and community patches into 
 - **Live Exposure / Brightness Slider (`LARP_EXPOSURE` + `F10` Menu)** (`-2.0` to `+2.0` EV live).
 - **Native HDR10 Output (`LARP_HDR=1`)** (`DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020`).
 - **Startup Hardware & Driver Advisor** + **One-Click Log Packager (`larp zip-logs`)** + **DirectStorage & Preload Thread Tuning** (`LARP_DSTORAGE_WORKERS`, `LARP_DSTORAGE_STAGING_MB`, `LARP_PRELOAD_THREADS`).
+- **Loose Files & Streamed Assets (`LARP_LOOSE_FILES=1` or the menu start option "Loose files")**: files under `<data>\mods\` replace the game's own by path (`mods\common\data\...` stands for `common:/data/...`), and `mods\stream\<name>.<ext>` replaces or adds streamed assets, without repacking archives. Folder: `LARP_LOOSE_FILES_DIR`, else `<LARP_DATA_DIR>\mods`; `LARP_LOOSE_FILES_STREAM=0` turns off the stream part. Every served file is logged. Game build 1.0.2.1 only. Ported from VISE's `vise-vfs`.
+- **Manual Gearbox (`LARP_MANUAL_GEARBOX=1` or the menu start option "Manual gearbox")**: on a controller, B + X switches manual and automatic, a tap on B shifts up, a tap on X shifts down, holding B or X for more than 250 ms keeps the game's own action, and holding LB is the clutch. Other settings and the full binding table are in `crates/larp-hle/src/manual_gearbox.rs`. Game build 1.0.2.1 only. Ported from Manual 6.
 
 ---
 
@@ -127,6 +129,8 @@ cargo build --release -p larp
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, and Z-ROX controller hold.
 - **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **[VISE](https://github.com/letilav0/VISE)** by letilav0 (`MIT`, Copyright (c) 2026 letilav0) for the loose-file and stream loading (`vise-vfs`), ported in `crates/larp-hle/src/loosefiles*`; its MIT notice is kept in that module.
+- **[Manual 6](https://github.com/jackonick/Manual-6)** by jackonick (`GPL-3.0-or-later`) for the manual gearbox, ported in `crates/larp-hle/src/manual_gearbox.rs`.
 
 Licensed under **GPL-3.0-or-later**. See [LICENSE](LICENSE).
 

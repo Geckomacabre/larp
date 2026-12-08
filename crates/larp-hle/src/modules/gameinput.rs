@@ -811,6 +811,20 @@ impl State {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
         }
+        // The manual gearbox takes its shift taps, switch and clutch out of the real pads: one
+        // reading a poll (its buttons and triggers kept once), the pads' buttons together, the
+        // triggers furthest pressed; what it hides or gives back applied to every pad.
+        if crate::manual_gearbox::installed() {
+            let (buttons, lt, rt) = pads
+                .iter()
+                .flatten()
+                .fold((0u32, 0f32, 0f32), |(b, l, r), p| (b | p.buttons, l.max(p.left_trigger), r.max(p.right_trigger)));
+            let out = crate::manual_gearbox::filter_pad(buttons, lt, rt, std::time::Instant::now());
+            let (hidden, given) = (buttons & !out, out & !buttons);
+            for p in pads.iter_mut().flatten() {
+                p.buttons = (p.buttons & !hidden) | given;
+            }
+        }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
         if std::mem::replace(&mut self.mapped, mapped) != mapped {

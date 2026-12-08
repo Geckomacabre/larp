@@ -249,6 +249,14 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // The manual gearbox (`LARP_MANUAL_GEARBOX=1` or the menu's start option, off by default),
+    // ported from Manual 6.
+    // SAFETY: as above.
+    unsafe { larp_hle::manual_gearbox::install(&hash, image.base()) };
+    // Loose files and streamed assets from the mods folder (`LARP_LOOSE_FILES=1` or the menu's
+    // start option, off by default), ported from VISE's vise-vfs.
+    // SAFETY: as above.
+    unsafe { larp_hle::loosefiles::install(&hash, image.base()) };
     // Script Hook VI (`LARP_SHVI=1`, off by default), ported from Darner.
     // SAFETY: as above.
     unsafe { larp_hle::shvi::install(image.base(), image.info().size_of_image as usize) };
@@ -629,7 +637,7 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
     let Ok(storage) = cfg.data_subdir(&format!("{:08X}/storage", title.id)) else { return (stream, card) };
     let settings = storage.with_file_name("settings.ini");
     let value = |key: &str| larp_hle::settings::menu_value(&settings, key);
-    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 7] = [
+    let vars: [(&str, &'static str, fn(&str) -> Option<&'static str>); 9] = [
         ("prompts", "LARP_PROMPTS", |v| match v {
             "xbox" => Some("xbox"),
             "playstation" => Some("playstation"),
@@ -643,6 +651,8 @@ pub fn menu_choices(exe: &Path, stream: Option<u64>, card: Option<u64>) -> (Opti
         ("advisor", "LARP_NO_ADVISOR", |v| (v == "0").then_some("1")),
         ("stretch", "LARP_STRETCH", |v| (v == "1").then_some("1")),
         ("display_mode", "LARP_DISPLAY_MODE", |v| (v == "borderless").then_some("borderless")),
+        ("manual_gearbox", "LARP_MANUAL_GEARBOX", |v| (v == "1").then_some("1")),
+        ("loose_files", "LARP_LOOSE_FILES", |v| (v == "1").then_some("1")),
     ];
     for (key, var, to) in vars {
         if std::env::var_os(var).is_some() {

@@ -32,6 +32,8 @@ pub mod firstperson;
 pub mod vignette;
 mod host;
 pub mod mousehook;
+pub mod loosefiles;
+pub mod manual_gearbox;
 pub mod modules;
 mod registry;
 pub mod rainrange;

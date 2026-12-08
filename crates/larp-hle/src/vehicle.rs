@@ -127,6 +127,17 @@ pub unsafe fn install(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Lets [`seat`] read where the player sits (for `crate::manual_gearbox`)
+/// without turning on either control here, if the image is build 1.0.2.1.
+///
+/// # Safety
+/// `base` is the mapped title image.
+pub unsafe fn track_seat(blake3_hex: &str, base: usize) {
+    if blake3_hex.to_ascii_lowercase().starts_with(BUILD_1_0_2_1) {
+        BASE.store(base, Ordering::Release);
+    }
+}
+
 /// # Safety
 /// As [`install`].
 unsafe fn install_auto_center(base: usize) {
