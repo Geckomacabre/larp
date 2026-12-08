@@ -120,8 +120,10 @@ pub const BECOME: u32 = 0xFFFF_FF04;
 /// threads on a pool of workers, and the cheat program's natives were recorded on five OS threads per session (larp's
 /// native traces of 2026-12-06/07, LARP_NATIVE_TRACE; the owner thread of the 2026-12-06 08:49 session, 8240, was one of
 /// the five). Taking it on the owner thread only worked once and then missed every call (play-20261207-225204.log:
-/// 8 of 8 handler calls on another thread). The game runs its own cheat bodies inside these handlers, on the same
-/// workers, so this is the game's own context for func_040FF1. Off the owner thread only the cash request is run there.
+/// 8 of 8 handler calls on another thread). The game runs its own cheat bodies inside the same kind of call: func_0984C2
+/// subscribes, with this handler, the input delegates func_098752 that call func_09C10E -> func_09B601, which builds the
+/// func_040FF1 delegate and runs it; so a menu-tab handler's return on its worker is the game's own context for it. Off
+/// the owner thread only the cash request is run there.
 pub const CASH: u32 = 0xFFFF_FF09;
 /// The cheat program, its code size on this build, and the two functions used, each checked by its first 16 bytes
 /// (from the program's dump, `LARP_SHVI_DIR\dumps\c3607fd5.bin`).
@@ -374,21 +376,19 @@ fn claim_cash() -> u64 {
 }
 
 /// The claimed cash request `seq` ends: answered with `result`, or (None) given back to wait for the next call.
+/// [`WORK`] is left as it is (the owner thread's next [`service`] clears it): stored from here it could clear a newer
+/// request's.
 fn finish_cash(seq: u64, result: Option<(i32, [u64; 4], u64)>) {
-    let pending = {
-        let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(q) = slot.as_mut().filter(|q| q.seq == seq) {
-            q.running = false;
-            if let Some((status, ret, pin_id)) = result {
-                q.done = true;
-                q.status = status;
-                q.ret = ret;
-                q.pin_id = pin_id;
-            }
+    let mut slot = REQUEST.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(q) = slot.as_mut().filter(|q| q.seq == seq) {
+        q.running = false;
+        if let Some((status, ret, pin_id)) = result {
+            q.done = true;
+            q.status = status;
+            q.ret = ret;
+            q.pin_id = pin_id;
         }
-        slot.is_some_and(|q| !q.done)
-    };
-    WORK.store(pending || !UNPINS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+    }
 }
 
 /// `script_call(thread, fn*, argc, args*, ...)` about to run one of the cheat program's menu-tab handlers
