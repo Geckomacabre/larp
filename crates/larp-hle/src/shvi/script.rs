@@ -124,6 +124,13 @@ pub const BECOME: u32 = 0xFFFF_FF04;
 /// subscribes, with this handler, the input delegates func_098752 that call func_09C10E -> func_09B601, which builds the
 /// func_040FF1 delegate and runs it; so a menu-tab handler's return on its worker is the game's own context for it. Off
 /// the owner thread only the cash request is run there.
+///
+/// LB+RB is no longer needed once larp has seen the cheat object (cash3): every call the engine makes into the cheat
+/// program with the object as its first cell ([`CHEAT_ENTRIES`]: its activation, its event and input handlers) is
+/// noted, the object pinned, and a cash request then runs at the owner thread's next outermost return, as the other
+/// script calls do ([`cash_at_anchor`]), after the object is checked again (same header, active, owner readable). The
+/// LB+RB route stays as the fallback. Nothing in this path gates on story progress: the handlers' only gate is the
+/// unlock 0xCA39875F (and the tunable 0x51755734 through flag 4), which the cash body does not ask.
 pub const CASH: u32 = 0xFFFF_FF09;
 /// The cheat program, its code size on this build, and the two functions used, each checked by its first 16 bytes
 /// (from the program's dump, `LARP_SHVI_DIR\dumps\c3607fd5.bin`).
@@ -146,6 +153,52 @@ const CHEAT_TABS_ON_LEFT: usize = 0x200;
 const CHEAT_TABS_ON_RIGHT: usize = 0x208;
 /// How long a [`CASH`] request waits for the engine's menu-tab call.
 const CASH_WAIT_MS: u64 = 6000;
+/// The cheat program's functions the engine calls with the cheat object (type_B2EFF05ED38301C4, made by func_03ED1B)
+/// as their first cell, with their cell counts: where larp learns the object without LB+RB ([`note_cheat`]). From the
+/// cheat script of this build, each a delegate bound to the cheat object, `Delegate.Ctor(d,
+/// cheat, fn)`: func_0974F2 (func_097399), func_040ADF and func_098752 (func_0984C2), func_0696C3, func_0422D8,
+/// func_09B408, func_09B583 and func_09C08F (func_09B068), func_044C98 (func_0695DB, called by func_09B068 with it). And
+/// the two with no caller nor reference in the script, so called by the engine (the object's virtuals): func_09B068
+/// (activation: subscribes all of the above, asks UNLOCK_IS_UNLOCKED(0xCA39875F)) and func_09B3C1 (deactivation: its
+/// task func_07CC1C unsubscribes them all and clears the tab actions). The offsets hold for the program's code size,
+/// checked with the name before an object is taken.
+const CHEAT_ACTIVATE: u32 = 0x9_B068;
+const CHEAT_DEACTIVATE: u32 = 0x9_B3C1;
+const CHEAT_ENTRIES: [(u32, u32, &str); 11] = [
+    (CHEAT_ACTIVATE, 1, "activation func_09B068"),
+    (CHEAT_DEACTIVATE, 1, "deactivation func_09B3C1"),
+    (CHEAT_TABS, 2, "LB/RB handler func_0974F2"),
+    (CHEAT_TABS_ON, 2, "LB/RB handler func_040ADF"),
+    (0x9_8752, 2, "cheat entry d-pad handler func_098752"),
+    (0x6_96C3, 2, "event handler func_0696C3"),
+    (0x4_22D8, 2, "event handler func_0422D8"),
+    (0x9_B408, 4, "event handler func_09B408"),
+    (0x9_B583, 17, "event handler func_09B583"),
+    (0x9_C08F, 3, "unlock handler func_09C08F"),
+    (0x4_4C98, 3, "event handler func_044C98"),
+];
+/// The cheat object's size as its type record has it (0x264), read up to.
+const CHEAT_SIZE: usize = 0x264;
+
+/// The cheat object larp last saw the engine pass to the cheat program ([`CHEAT_ENTRIES`]): where, its first word (the
+/// object header, checked again before use), whether its last call was not the deactivation, and its pin (a strong
+/// handle made on the owner thread, so the object outlives a deactivation while larp holds it).
+#[derive(Clone, Copy)]
+struct Cheat {
+    object: usize,
+    header: u64,
+    program: usize,
+    active: bool,
+    from: &'static str,
+}
+static CHEAT: Mutex<Option<Cheat>> = Mutex::new(None);
+/// A newly seen cheat object waits to be pinned on the owner thread ([`service`]).
+static CHEAT_PIN_WANTED: AtomicBool = AtomicBool::new(false);
+/// (object, pin id) of the pinned cheat object; touched only in [`service`].
+static CHEAT_PINNED: Mutex<(usize, u64)> = Mutex::new((0, 0));
+/// Cheat objects noted (calls of [`CHEAT_ENTRIES`] taken), and cash runs from the owner thread's anchor.
+static CHEAT_NOTED_N: AtomicU32 = AtomicU32::new(0);
+static CASH_OWNER_RUNS_N: AtomicU32 = AtomicU32::new(0);
 /// `object*(const ref16*)`: the engine's resolver of a reference to its ped (IsA(CPed), else 0). Its bytes at
 /// [0, 6), [10, 14) and [15, 35); a call and a jump's offsets between.
 const RESOLVE_PED: usize = 0x526_E340;
@@ -312,6 +365,10 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
         // SAFETY: the thunk's saved registers.
         watch_program(unsafe { (*regs).rdx } as usize);
     }
+    if CASH_ON.load(Ordering::Relaxed) && !SERVICING.get() {
+        // SAFETY: the thunk's saved registers.
+        note_cheat(unsafe { &*regs });
+    }
     if !WORK.load(Ordering::Relaxed) || SERVICING.get() || ARMED.get() {
         return;
     }
@@ -323,7 +380,17 @@ unsafe extern "C" fn at_script_call(regs: *mut Regs) {
     if CASH_WAITING.load(Ordering::Relaxed) {
         // Only the cheat program's menu-tab call (its first argument is the cheat object), outermost on its thread,
         // and only by the one thread that claims the request.
-        let Some(anchor) = cash_anchor(r) else { return };
+        let Some(anchor) = cash_anchor(r) else {
+            // Not the menu-tab call: with the cheat object known, the owner thread's next outermost return serves the
+            // request as any other ([`run`] -> [`cash_at_anchor`]); no LB+RB needed.
+            if owner && cheat_known() {
+                let thread = r.rcx as usize;
+                if thread != 0 && idle(thread) {
+                    arm(r, thread);
+                }
+            }
+            return;
+        };
         let thread = r.rcx as usize;
         let idle_now = thread != 0 && idle(thread);
         let seq = if idle_now { claim_cash() } else { 0 };
@@ -424,6 +491,165 @@ fn cash_anchor(r: &Regs) -> Option<(usize, u64)> {
     }
     let p0 = read::<u64>(args);
     (p0 >= 0x10000).then_some((program, p0))
+}
+
+/// Before each of the title's `script_call`s while cash is on: a call of one of [`CHEAT_ENTRIES`] in the cheat program
+/// (its name and code size checked, the cell count its own) gives the cheat object, its first cell. Noted with its
+/// header; a new one is pinned at the owner thread's next anchor. The deactivation marks it inactive (its tab actions
+/// are cleared by then anyway, which [`cheat_usable`] checks).
+fn note_cheat(r: &Regs) {
+    let fnref = r.rdx as usize;
+    if fnref < 0x10000 {
+        return;
+    }
+    let offset = read::<u32>(fnref);
+    let Some(&(_, cells, from)) = CHEAT_ENTRIES.iter().find(|e| e.0 == offset) else { return };
+    let program = read::<usize>(fnref + 8);
+    if program < 0x10000
+        || read::<u32>(program + PROGRAM_NAME) != CHEAT_PROGRAM
+        || read::<u32>(program + PROGRAM_CODE_SIZE) != CHEAT_CODE_SIZE
+    {
+        return;
+    }
+    let (argc, args) = (r.r8 as u32, r.r9 as usize);
+    if argc != cells || args < 0x10000 {
+        return;
+    }
+    let object = read::<u64>(args) as usize;
+    if object < 0x10000 {
+        return;
+    }
+    let active = offset != CHEAT_DEACTIVATE;
+    let mut slot = CHEAT.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(c) = slot.as_mut().filter(|c| c.object == object) {
+        c.active = active;
+        c.from = from;
+        c.program = program;
+        if !active {
+            tracing::info!(cheat = format_args!("{object:#x}"), "shvi: cash: the cheat object was deactivated (func_09B3C1)");
+        }
+        return;
+    }
+    if !active || !readable(object, CHEAT_SIZE) {
+        return;
+    }
+    let header = read::<u64>(object);
+    let flags = read::<u32>(object + CHEAT_FLAGS);
+    let owner = read::<u64>(object + CHEAT_OWNER);
+    *slot = Some(Cheat { object, header, program, active, from });
+    drop(slot);
+    CHEAT_NOTED_N.fetch_add(1, Ordering::Relaxed);
+    CHEAT_PIN_WANTED.store(true, Ordering::Relaxed);
+    WORK.store(true, Ordering::Relaxed);
+    tracing::info!(
+        cheat = format_args!("{object:#x}"),
+        header = format_args!("{header:#x}"),
+        flags = format_args!("{flags:#x}"),
+        owner = format_args!("{owner:#x}"),
+        from,
+        "shvi: cash: the cheat object seen (Add Money no longer needs LB+RB)"
+    );
+}
+
+/// A cheat object is known and was not deactivated since.
+fn cheat_known() -> bool {
+    CHEAT.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|c| c.active)
+}
+
+/// The fields `func_040FF1` and the two tab handlers use, read from `object`: (flags, owner, tab actions set, owner
+/// readable). `None` if the object cannot be read.
+fn cheat_fields(object: usize) -> Option<(u32, u64, bool, bool)> {
+    if !readable(object, CHEAT_SIZE) {
+        return None;
+    }
+    let flags = read::<u32>(object + CHEAT_FLAGS);
+    let owner = read::<u64>(object + CHEAT_OWNER);
+    // Its menu-tab actions at +0x8/+0x10 (cheat entry off) or +0x200/+0x208 (on): one pair is set while it is active
+    // (func_097399 / func_0984C2 set them at activation, the deactivation clears both).
+    let tabs = (read::<u64>(object + 0x8) != 0 && read::<u64>(object + 0x10) != 0)
+        || (read::<u64>(object + CHEAT_TABS_ON_LEFT) != 0 && read::<u64>(object + CHEAT_TABS_ON_RIGHT) != 0);
+    Some((flags, owner, tabs, owner != 0 && readable(owner as usize, 8)))
+}
+
+/// The noted cheat object, if it still is one now: the same header, flags in the script's bits (0 to 8), a tab pair set
+/// (active), an owner that can be read.
+fn cheat_usable(c: &Cheat) -> bool {
+    if !c.active || read_header(c.object) != Some(c.header) {
+        return false;
+    }
+    matches!(cheat_fields(c.object), Some((flags, _, true, true)) if flags < 0x200)
+}
+
+fn read_header(object: usize) -> Option<u64> {
+    readable(object, 8).then(|| read::<u64>(object))
+}
+
+/// Pins a newly noted cheat object (and lets go of the one pinned before), on the owner thread in [`service`].
+unsafe fn pin_cheat() {
+    if !CHEAT_PIN_WANTED.swap(false, Ordering::Relaxed) {
+        return;
+    }
+    let Some(c) = *CHEAT.lock().unwrap_or_else(|e| e.into_inner()) else { return };
+    let mut pinned = CHEAT_PINNED.lock().unwrap_or_else(|e| e.into_inner());
+    if pinned.0 == c.object && pinned.1 != 0 {
+        return;
+    }
+    if read_header(c.object) != Some(c.header) {
+        return;
+    }
+    // SAFETY: on the owner thread in service, outside any script function; the object was live a moment ago (the engine
+    // had just passed it) and its header is unchanged.
+    let pin = unsafe { pin_now(c.object) };
+    if pin == 0 {
+        return;
+    }
+    if pinned.1 != 0 {
+        // SAFETY: as above.
+        unsafe { unpin_now(pinned.1) };
+    }
+    *pinned = (c.object, pin);
+    tracing::info!(cheat = format_args!("{:#x}", c.object), pin, "shvi: cash: the cheat object pinned");
+}
+
+/// [`CASH`] at the owner thread's outermost return (from [`run`]), with the noted cheat object: claimed, run, answered
+/// here. `None` always (the answer goes through [`finish_cash`]); the request keeps waiting (the LB+RB route still open)
+/// when no usable object is known, or the thread links no copy of the cheat program.
+unsafe fn cash_at_anchor(base: usize, thread: usize) -> Option<(i32, [u64; 4], u64)> {
+    let c = (*CHEAT.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if !cheat_usable(&c) {
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        if TOLD.fetch_add(1, Ordering::Relaxed) < 8 {
+            let (flags, owner, tabs, owner_ok) = cheat_fields(c.object).unwrap_or_default();
+            tracing::info!(
+                cheat = format_args!("{:#x}", c.object),
+                active = c.active,
+                header_same = read_header(c.object) == Some(c.header),
+                flags = format_args!("{flags:#x}"),
+                owner = format_args!("{owner:#x}"),
+                tabs,
+                owner_ok,
+                "shvi: cash: the noted cheat object is not usable now: waiting for LB+RB instead"
+            );
+        }
+        if let Some(n) = CHEAT.lock().unwrap_or_else(|e| e.into_inner()).as_mut().filter(|n| n.object == c.object) {
+            n.active = false;
+        }
+        return None;
+    }
+    // The thread's own link of the program if it has one, else the program the engine called the object's code in.
+    let program = find_program(thread, CHEAT_PROGRAM).unwrap_or(c.program);
+    if read::<u32>(program + PROGRAM_NAME) != CHEAT_PROGRAM {
+        return None;
+    }
+    let seq = claim_cash();
+    if seq == 0 {
+        return None;
+    }
+    CASH_OWNER_RUNS_N.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: on the owner thread at an outermost return, the thread idle; the object checked just now.
+    let out = unsafe { cash(base, thread, program, c.object as u64) };
+    finish_cash(seq, Some(out));
+    None
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -540,6 +766,8 @@ unsafe fn service(thread: usize) {
         // SAFETY: on the owner thread, outside any script function.
         unsafe { unpin_now(pin) };
     }
+    // SAFETY: as above.
+    unsafe { pin_cheat() };
     let waiting = *REQUEST.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(q) = waiting.filter(|q| !q.done) {
         // SAFETY: as above.
@@ -553,7 +781,10 @@ unsafe fn service(thread: usize) {
         }
     }
     let pending = REQUEST.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|r| !r.done);
-    WORK.store(pending || !UNPINS.lock().unwrap_or_else(|e| e.into_inner()).is_empty(), Ordering::Relaxed);
+    WORK.store(
+        pending || !UNPINS.lock().unwrap_or_else(|e| e.into_inner()).is_empty() || CHEAT_PIN_WANTED.load(Ordering::Relaxed),
+        Ordering::Relaxed,
+    );
 }
 
 /// `program` as linked into the script thread (its root program or one of its imports).
@@ -594,7 +825,10 @@ unsafe fn run(thread: usize, q: &Request) -> Option<(i32, [u64; 4], u64)> {
         return Some(unsafe { become_person(base, &q.args) });
     }
     if q.offset == CASH {
-        return None; // run only at the menu-tab call's return (after_script_call): keep waiting
+        // With the cheat object known: here, at the owner thread's anchor. Otherwise at the menu-tab call's return
+        // (after_script_call) on whichever thread runs it.
+        // SAFETY: on the owner thread at an outermost return, the thread idle (service's caller).
+        return unsafe { cash_at_anchor(base, thread) };
     }
     let Some(program) = find_program(thread, q.program) else {
         NO_PROGRAM_N.fetch_add(1, Ordering::Relaxed);
@@ -1211,7 +1445,10 @@ pub unsafe extern "C" fn script_call(
                     nested = CASH_NOT_IDLE_N.load(Ordering::Relaxed),
                     claimed_elsewhere = CASH_CLAIMED_N.load(Ordering::Relaxed),
                     busy_after = CASH_NOT_IDLE_AFTER_N.load(Ordering::Relaxed),
-                    "shvi: cash: the cheat program's menu-tab call (LB+RB) was not taken in time (counts since start)"
+                    cheat_objects_noted = CHEAT_NOTED_N.load(Ordering::Relaxed),
+                    cheat_known = cheat_known(),
+                    owner_runs = CASH_OWNER_RUNS_N.load(Ordering::Relaxed),
+                    "shvi: cash: no cheat object usable and the cheat program's menu-tab call (LB+RB) was not taken in time (counts since start)"
                 );
             }
             tracing::warn!(
@@ -1279,7 +1516,7 @@ pub unsafe fn install(base: usize, size: usize) {
     READY.store(true, Ordering::Release);
     if std::env::var("LARP_SHVI_CASH").is_ok_and(|v| v == "1") {
         CASH_ON.store(true, Ordering::Relaxed);
-        tracing::info!("shvi: cash on (LARP_SHVI_CASH=1): the game's playercash body runs at the cheat program's menu-tab call");
+        tracing::info!("shvi: cash on (LARP_SHVI_CASH=1): the game's playercash body runs with the cheat object the engine last passed the cheat program (else at its LB/RB menu-tab call)");
     }
     if std::env::var("LARP_SHVI_PROGRAMS").is_ok_and(|v| v == "1") {
         *WATCH_T0.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
