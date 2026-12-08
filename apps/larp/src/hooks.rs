@@ -2147,6 +2147,40 @@ pub fn first_person(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Where the vignette request's intensity lies in it (r8 at the call).
+static VIGNETTE_INTENSITY_AT: AtomicUsize = AtomicUsize::new(0);
+
+/// At the time cycle's `call vignette_request(slots, 1, request)`: the
+/// request's intensity made 0 while the `vignette` option is off.
+unsafe extern "C" fn vignette_requesting(regs: *mut larp_loader::callhook::Regs) {
+    // SAFETY: the thunk passes its saved registers; r8 is the request on
+    // the caller's stack, filled, at the call (`larp_game::hooks::Vignette`).
+    unsafe {
+        let request = (*regs).r8 as usize;
+        larp_hle::vignette::requesting((request + VIGNETTE_INTENSITY_AT.load(Ordering::Relaxed)) as *mut f32);
+    }
+}
+
+/// Redirects the time cycle's call of the title's vignette request in the
+/// image at `base`, if it is a build we have it for: the `vignette` option
+/// (the settings file, the menu's row, `LARP_VIGNETTE`) then takes the
+/// screen-edge vignette away or gives it back, at once. Call before the
+/// title runs.
+pub fn vignette(blake3_hex: &str, base: usize) {
+    let Some(v) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.vignette.as_ref()) else {
+        tracing::warn!("hook: none for this build (vignette request): the vignette option does nothing");
+        return;
+    };
+    VIGNETTE_INTENSITY_AT.store(v.intensity_at, Ordering::Relaxed);
+    // SAFETY: the table is for this exact image (its hash), mapped at
+    // `base`, and no title code runs yet; `redirect_call` checks that the
+    // five bytes are that call, and the thunk keeps every register.
+    match unsafe { larp_loader::callhook::redirect_call(base + v.site, base + v.target, vignette_requesting) } {
+        Ok(()) => tracing::debug!("hook: the time cycle's vignette request at title+{:#x} (the vignette option)", v.site),
+        Err(e) => tracing::warn!("hook: the vignette request at title+{:#x} not placed: {e}; the vignette option does nothing", v.site),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's

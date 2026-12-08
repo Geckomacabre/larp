@@ -55,6 +55,9 @@ pub enum Target {
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
+    /// The title's screen-edge vignette from its time cycle
+    /// (`larp_hle::vignette`): 0 off, 1 on.
+    Vignette,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -82,6 +85,7 @@ impl Target {
             Target::NvapiCvv => Some("off"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
+            Target::Vignette => Some("on"),
         }
     }
 
@@ -100,6 +104,7 @@ impl Target {
             | Target::TextureDetail
             | Target::NvapiCvv
             | Target::FirstPerson
+            | Target::Vignette
             | Target::Language => false,
         }
     }
@@ -338,6 +343,18 @@ pub const SETTINGS: &[Setting] = &[
         ],
         when: When::Now,
         env: Some("LARP_EXPOSURE"),
+    },
+    Setting {
+        key: "vignette",
+        page: Page::Picture,
+        label: "Vignette",
+        about: "The darkened corners and edges of the picture that the title's time cycle adds (off takes them away; vignettes the title's effects ask for still show). Game build 1.0.2.1 only.",
+        // The time cycle's request to the title's vignette slots
+        // (`crate::hooks::Vignette`).
+        target: Target::Vignette,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_VIGNETTE"),
     },
     Setting {
         key: "frame_generation",

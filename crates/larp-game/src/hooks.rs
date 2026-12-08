@@ -1257,6 +1257,7 @@ pub struct Hooks {
     pub speech: Option<Speech>,
     pub audio_mix_unlock: Option<AudioMixUnlock>,
     pub first_person: Option<FirstPerson>,
+    pub vignette: Option<Vignette>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -1961,6 +1962,14 @@ const HOOKS: &[Hooks] = &[Hooks {
         view_state: 0x507_3C20,
         view_mode_at: 0x98,
     }),
+    vignette: Some(Vignette {
+        // In the time cycle's postfx update (title+0x162_DDB0): `mov r8, rdi`
+        // (the request at rsp+130h), `mov edx, 1`, `mov rcx, rbx` (the
+        // request slots, title+0x765_9B90) before it.
+        site: 0x162_F21D,
+        target: 0x49_B3F0,
+        intensity_at: 0x30,
+    }),
 }];
 
 /// The title's first-person view, which no control of its reaches
@@ -1982,6 +1991,47 @@ pub struct FirstPerson {
     /// that holds the view mode, a u32 at `view_mode_at` in it.
     pub view_state: usize,
     pub view_mode_at: usize,
+}
+
+/// The title's screen-edge vignette from its time cycle
+/// (`larp_hle::vignette`): the `vignette` option. Read in this build:
+///
+/// - The time cycle's variable table (title+0x65D_9A20, 0x57F records of
+///   0x18 bytes: index, joaat of the name, default, type) has
+///   `postfx_vignette_tint_r/g/b` at 0x2E2 to 0x2E4,
+///   `postfx_vignette_intensity` (0xC51C8494) at 0x2E5, `axis_scale_x/y`,
+///   `inner_radius` and `outer_radius` at 0x2E6 to 0x2E9; the keyframe
+///   files (common.rpf, `timecycle_keyframe_data`) set the intensity for
+///   each hour: 0.2996 or 0.3 in most, 0 in some, 1 in a few.
+/// - The postfx update (title+0x162_DDB0) reads them from the blended
+///   keyframe (title+0xAB4_8D40, variable `i` at `4 * i`; the modifiers
+///   are blended into it by title+0x52A_9C70), fills a vignette request on
+///   its stack (title+0x507_9DB0 makes it with intensity 0: no vignette):
+///   +0x10 the radii, +0x20 the axis scales, +0x30 the intensity (the
+///   slot's own if above 0, else the keyframe's), +0x34 the tint as RGBA8,
+///   and passes it, slot 1, to `vignette_request` (`site`).
+/// - `vignette_request(slots, slot, request)` (title+0x49_B3F0, a leaf,
+///   its one direct caller is `site`) keeps a request whose intensity is
+///   above the slot's. Later in the same update (title+0x162_F40A) the
+///   slot is copied into the frame's postfx data and reset to the empty
+///   request (title+0x1B_BF70, title+0x1B_BFC0); title+0x67_E270
+///   makes the pass's constants from the copy: the tint / 255 with the
+///   intensity in w.
+///
+/// With the option off the request's intensity is 0 at the call: the time
+/// cycle's request is never kept, the slot stays the empty one, and
+/// requests of the title's effects (title+0x49_B2F0, which jumps to
+/// `vignette_request` through title+0x25F_3CA0 with these slots or through
+/// title+0x49_B3D0 with the other set at title+0x765_9A80) still go
+/// through.
+#[derive(Debug, Clone, Copy)]
+pub struct Vignette {
+    /// Offset in the image of the `call vignette_request` (E8 rel32).
+    pub site: usize,
+    /// Offset in the image of `vignette_request`.
+    pub target: usize,
+    /// The intensity's offset in the request (an f32; r8 at the call).
+    pub intensity_at: usize,
 }
 
 /// The hooks of the build with this BLAKE3 hash, if we have any for it.
