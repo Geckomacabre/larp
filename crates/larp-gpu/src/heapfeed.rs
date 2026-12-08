@@ -192,6 +192,50 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Its place among every copy queued so far ([`ANNOUNCED`]).
+    pub(crate) seq: u64,
+}
+
+/// Copies queued so far (each takes the next number, under the feed's lock).
+static ANNOUNCED: AtomicU64 = AtomicU64::new(0);
+
+thread_local! {
+    /// The submission this thread prepares sends the copies queued up to
+    /// this number only ([`sends_up_to`]); `u64::MAX`: all of them.
+    static SEND_LIMIT: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// Copies queued so far: taken in the title's call by the submit thread's
+/// job (`crate::submitthread`), so that its submission sends only the
+/// copies of announcements made before the call.
+pub(crate) fn announced() -> u64 {
+    ANNOUNCED.load(Ordering::Acquire)
+}
+
+/// Runs `f` (a submission prepared on the submit thread) with this thread's
+/// sends of queued copies limited to those numbered up to `limit`: an
+/// announcement made after the title's call goes ahead of the next
+/// submission, as it did when the call prepared its submission itself, not
+/// ahead of the lists of the call (which would read the later bytes).
+pub(crate) fn sends_up_to<R>(limit: u64, f: impl FnOnce() -> R) -> R {
+    let before = SEND_LIMIT.with(|l| l.replace(limit));
+    let back = f();
+    SEND_LIMIT.with(|l| l.set(before));
+    back
+}
+
+/// The queued copies this thread's submission sends, in order: those up to
+/// its limit ([`sends_up_to`]); the rest stay queued.
+fn take_queued(feed: &mut Feed) -> Vec<Queued> {
+    let limit = SEND_LIMIT.with(|l| l.get());
+    let queued = if limit == u64::MAX {
+        std::mem::take(&mut feed.queued)
+    } else {
+        let cut = feed.queued.iter().position(|q| q.seq > limit).unwrap_or(feed.queued.len());
+        feed.queued.drain(..cut).collect()
+    };
+    QUEUED.store(!feed.queued.is_empty(), Ordering::Release);
+    queued
 }
 
 /// The card buffer and what it is of.
@@ -337,12 +381,14 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of `to - from` bytes,
             // apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, to - from) };
-            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+            let seq = ANNOUNCED.fetch_add(1, Ordering::AcqRel) + 1;
+            self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
             QUEUED.store(true, Ordering::Release);
             return Ok(());
         }
         take(from, data, to - from);
-        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len });
+        let seq = ANNOUNCED.fetch_add(1, Ordering::AcqRel) + 1;
+        self.queued.push(Queued { buffer, offset, arena, at: (from - start) as u64, len, seq });
         QUEUED.store(true, Ordering::Release);
         Ok(())
     }
@@ -1607,8 +1653,7 @@ pub(crate) fn queued() -> bool {
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let queued = take_queued(&mut feed);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }
@@ -1631,8 +1676,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
     let (queued, buffer) = {
         let mut feed = feed();
-        QUEUED.store(false, Ordering::Release);
-        let queued = std::mem::take(&mut feed.queued);
+        let queued = take_queued(&mut feed);
         for q in &queued {
             feed.staging.taken(q.arena, number);
         }

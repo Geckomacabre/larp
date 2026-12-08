@@ -35,6 +35,13 @@ pub(crate) enum Job {
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
+        /// `LARP_SUBMIT_CHECK=1`: the sums of what its steps read, taken
+        /// in the title's call (`crate::host::submit_check`).
+        sums: Option<crate::host::SourceSums>,
+        /// The fed heap's copies queued before the call
+        /// (`crate::heapfeed::announced`): the submission sends those
+        /// only.
+        fed: u64,
     },
     /// A title fence signal behind what was given before it: set behind
     /// the flights (`crate::host::late_signal_now`) or at once.
@@ -199,13 +206,14 @@ fn switch(name: &str) -> bool {
 pub(crate) fn say_switches() {
     let asked = switch("LARP_SUBMIT_THREAD");
     tracing::info!(
-        "submit switches: LARP_SUBMIT_THREAD={} LARP_MERGE_BARRIERS={}",
+        "submit switches: LARP_SUBMIT_THREAD={} LARP_MERGE_BARRIERS={} LARP_SUBMIT_CHECK={}",
         match (asked, on()) {
             (true, true) => "on (submissions prepared on a thread of their own)",
             (true, false) => "asked but off (needs submissions sent ahead: LARP_GPU_TIMING is set)",
             _ => "off",
         },
-        if merge_barriers() { "on" } else { "off" },
+        if merge_barriers() { "on (not built yet: no effect)" } else { "off" },
+        if crate::host::submit_check() { "on" } else { "off" },
     );
 }
 
@@ -251,7 +259,9 @@ pub(crate) fn run(
         return Err((lists, order));
     }
     start();
-    FIFO.push(Sent(Job::Run { lists, order, queue, after }));
+    let sums = crate::host::submit_check().then(|| crate::host::source_sums(&lists, &order, !FIFO.idle()));
+    let fed = crate::heapfeed::announced();
+    FIFO.push(Sent(Job::Run { lists, order, queue, after, sums, fed }));
     Ok(())
 }
 
@@ -307,10 +317,13 @@ fn worker() {
         };
         let began = std::time::Instant::now();
         match job {
-            Job::Run { lists, order, queue, after } => {
+            Job::Run { lists, order, queue, after, sums, fed } => {
                 let _zone = larp_tracy::zone!("submit thread: a title submission");
+                if let Some(sums) = &sums {
+                    crate::host::source_check(sums);
+                }
                 match crate::host::host() {
-                    Some(host) => host.execute_late_now(lists, order, queue, after),
+                    Some(host) => crate::heapfeed::sends_up_to(fed, || host.execute_late_now(lists, order, queue, after)),
                     None => crate::list::recycle(lists, &order),
                 }
                 STATS[RUNS].fetch_add(1, Ordering::Relaxed);
@@ -355,6 +368,7 @@ pub(crate) fn line(frames: f64) {
         s[DRAINS + 5] / 1000.0,
         FIFO.take_deepest(),
     );
+    crate::host::checked_line(frames);
 }
 
 #[cfg(test)]

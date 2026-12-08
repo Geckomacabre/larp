@@ -3142,6 +3142,156 @@ impl StepFrom {
     }
 }
 
+/// `LARP_SUBMIT_CHECK=1` (with `crate::submitthread` on): the title memory
+/// each step of a submission reads (copies, fills, refreshes, exact
+/// refreshes, host reads; the first [`CHECK_MOST`] bytes of each) is summed
+/// in the title's call and again on the submit thread just before the
+/// submission is prepared. A sum that changed is counted by step kind and
+/// by why it may have changed: a flight in the air wrote the bytes, jobs
+/// given before it were still pending (their copies and landings), or
+/// neither, which leaves the title writing them after its call returned.
+/// The last kind is what preparing later reads differently from preparing
+/// in the call; the first of them are named.
+pub(crate) fn submit_check() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::submitthread::on() && std::env::var("LARP_SUBMIT_CHECK").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Bytes of one step's source that [`submit_check`] sums.
+const CHECK_MOST: usize = 64 << 10;
+/// Bytes a submission's sums read at most (the rest of its steps unsummed).
+const CHECK_TOTAL: usize = 16 << 20;
+
+/// Step kinds of [`submit_check`]: copy, the four fills (by [`StepFrom`]),
+/// refresh, exact refresh, host read.
+pub(crate) const CHECK_KINDS: [&str; 8] =
+    ["title copy", "fill table cbv", "fill root cbv", "fill upload", "fill footprint", "refresh", "exact refresh", "host read"];
+
+/// A submission's sums, taken in the title's call: per step summed, in
+/// order, its kind, address, bytes, sum, and whether a flight in the air
+/// wrote it then; and whether jobs were pending.
+pub(crate) struct SourceSums {
+    steps: Vec<(u8, usize, usize, u64, bool)>,
+    behind: bool,
+}
+
+/// Changed sums since the last frame-rate line, by why (flight, behind
+/// jobs, title) and kind; and steps summed.
+pub(crate) static CHECKED: [[std::sync::atomic::AtomicU64; 8]; 4] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 8] }; 4];
+
+fn step_source(step: &Step) -> Option<(u8, usize, usize)> {
+    match *step {
+        Step::Copy(_, src, len, _) => Some((0, src, len)),
+        Step::Fill(_, src, len, made) => Some((
+            match made {
+                StepFrom::FillTable => 1,
+                StepFrom::FillRoot => 2,
+                StepFrom::FillUpload => 3,
+                StepFrom::FillFootprint => 4,
+                StepFrom::CopyRegion | StepFrom::CopyResource => 0,
+            },
+            src,
+            len,
+        )),
+        Step::Refresh(_, address, len, _) => Some((5, address, len)),
+        Step::Exact(_, address, len, _) => Some((6, address, len)),
+        Step::HostRead(address, len, _) => Some((7, address, len)),
+        Step::Run(_) | Step::Host(_) | Step::GpuWrite(..) => None,
+    }
+}
+
+fn source_sum(src: usize, len: usize, scratch: &mut Vec<u8>) -> u64 {
+    use std::hash::Hasher;
+    scratch.clear();
+    scratch.resize(len, 0);
+    {
+        let _read = crate::safecopy::step();
+        copy_mapped(scratch.as_mut_ptr(), src as *const u8, len, false);
+    }
+    let mut h = std::hash::DefaultHasher::new();
+    h.write(scratch);
+    h.finish()
+}
+
+/// [`submit_check`]'s sums of the lists `order` names, in the title's call.
+pub(crate) fn source_sums(lists: &[crate::list::Detached], order: &[usize], behind: bool) -> SourceSums {
+    let _zone = larp_tracy::zone!("submit check: sums in the call");
+    let mut scratch = Vec::new();
+    let mut total = 0;
+    let mut steps = Vec::new();
+    'all: for &i in order {
+        for step in &lists[i].host().deferred().copies {
+            let Some((kind, src, len)) = step_source(step) else { continue };
+            let len = len.min(CHECK_MOST);
+            if len == 0 || src == 0 {
+                continue;
+            }
+            total += len;
+            if total > CHECK_TOTAL {
+                break 'all;
+            }
+            let in_air = flights_write(src, src + len);
+            steps.push((kind, src, len, source_sum(src, len, &mut scratch), in_air));
+        }
+    }
+    SourceSums { steps, behind }
+}
+
+/// [`submit_check`]'s compare, on the submit thread before the submission
+/// is prepared.
+pub(crate) fn source_check(sums: &SourceSums) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static NAMED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let _zone = larp_tracy::zone!("submit check: compare before preparing");
+    let mut scratch = Vec::new();
+    for &(kind, src, len, sum, in_air) in &sums.steps {
+        CHECKED[3][kind as usize].fetch_add(1, Relaxed);
+        if source_sum(src, len, &mut scratch) == sum {
+            continue;
+        }
+        let why = if in_air || flights_write(src, src + len) {
+            0
+        } else if sums.behind {
+            1
+        } else {
+            2
+        };
+        CHECKED[why][kind as usize].fetch_add(1, Relaxed);
+        if why == 2 && NAMED.fetch_add(1, Relaxed) < 64 {
+            tracing::debug!(
+                kind = CHECK_KINDS[kind as usize],
+                address = format_args!("{src:#x}"),
+                len,
+                "submit check: title memory a step reads changed after the title's call returned (no flight, nothing given before it)"
+            );
+        }
+    }
+}
+
+/// [`CHECKED`] for the frame-rate line, and zeroed.
+pub(crate) fn checked_line(frames: f64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if !submit_check() {
+        return;
+    }
+    let take = |row: usize| -> Vec<String> {
+        CHECKED[row]
+            .iter()
+            .zip(CHECK_KINDS)
+            .filter_map(|(n, name)| {
+                let n = n.swap(0, Relaxed);
+                (n > 0).then(|| format!("{name} {:.1}", n as f64 / frames))
+            })
+            .collect()
+    };
+    let (flight, behind, title, summed) = (take(0), take(1), take(2), take(3));
+    tracing::debug!(
+        "submit check per frame: steps summed {summed:?}; changed after the call: by the title {title:?}, \
+         under flights {flight:?}, with jobs given before {behind:?}"
+    );
+}
+
 /// One piece of submission-time work, in recorded order.
 enum Step {
     /// A copy into title memory (destination, source, bytes, what made
