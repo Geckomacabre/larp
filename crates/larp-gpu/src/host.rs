@@ -1665,6 +1665,12 @@ fn create() -> windows::core::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        if !on_wine() {
+            let pix = crate::pix::capturing();
+            crate::pipeline::set_windows_identity(
+                adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)),
+            );
+        }
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -6122,6 +6128,45 @@ fn hand_back(back: &[Declared]) {
 }
 
 impl Host {
+    /// Whether the active adapter is a native Windows NVIDIA Blackwell GPU.
+    pub(crate) fn is_nvidia_blackwell(&self) -> bool {
+        static BLACKWELL: OnceLock<bool> = OnceLock::new();
+        *BLACKWELL.get_or_init(|| {
+            if on_wine() {
+                return false;
+            }
+            let Some(adapter) = self.adapter.as_ref() else { return false };
+            // SAFETY: plain DXGI descriptor query on a live adapter.
+            let Ok(desc) = (unsafe { adapter.GetDesc1() }) else { return false };
+            if desc.VendorId != 0x10de {
+                return false;
+            }
+            let len = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+            is_nvidia_blackwell_description(&String::from_utf16_lossy(&desc.Description[..len]))
+        })
+    }
+
+    /// NVIDIA display driver version (e.g. `61664` for `616.64`) on native Windows.
+    pub(crate) fn nvidia_driver_version(&self) -> Option<u32> {
+        static VERSION: OnceLock<Option<u32>> = OnceLock::new();
+        *VERSION.get_or_init(|| {
+            if on_wine() {
+                return None;
+            }
+            let adapter = self.adapter.as_ref()?;
+            // SAFETY: plain DXGI descriptor query on a live adapter.
+            let desc = unsafe { adapter.GetDesc1() }.ok()?;
+            if desc.VendorId != 0x10de {
+                return None;
+            }
+            // SAFETY: queries the UMD version for IDXGIDevice on this adapter.
+            let umd = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+            let build = ((umd >> 16) & 0xffff) as u32;
+            let revision = (umd & 0xffff) as u32;
+            Some((build % 10) * 10_000 + revision)
+        })
+    }
+
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
     pub(crate) fn mesh_shaders(&self) -> bool {
@@ -12302,6 +12347,54 @@ unsafe extern "system" {
 }
 
 /// Whether we run under Wine (ntdll exports `wine_get_version`).
+/// `LARP_D3D12_DEBUG`: whether the D3D12 debug layer is asked for. Read once per run.
+pub(crate) fn d3d12_debug_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_D3D12_DEBUG").is_some())
+}
+
+/// `LARP_D3D12_GBV`: GPU-based validation, which acts only with the debug
+/// layer on ([`d3d12_debug_on`]). Read once per run.
+pub(crate) fn d3d12_gbv_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| d3d12_debug_on() && std::env::var_os("LARP_D3D12_GBV").is_some())
+}
+
+pub(crate) fn is_nvidia_blackwell_description(description: &str) -> bool {
+    let upper = description.to_ascii_uppercase();
+    upper.contains("BLACKWELL") || upper.contains("RTX 50") || upper.contains("RTX PRO")
+}
+
+/// Native driver blob compatibility for the adapter selected by D3D12: its
+/// PCI IDs and description, and the driver package version (upstream also
+/// keys on the display device path; the description is used here).
+pub(crate) fn windows_pipeline_identity(
+    adapter: &IDXGIAdapter3,
+    pix: bool,
+) -> Option<crate::pipeline::WindowsIdentity> {
+    // SAFETY: the live adapter fills a descriptor with value fields.
+    let desc = unsafe { adapter.GetDesc1() }.ok()?;
+    // SAFETY: reports the selected adapter's driver package version.
+    let driver = unsafe { adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }.ok()? as u64;
+    if desc.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 | DXGI_ADAPTER_FLAG_REMOTE.0) as u32 != 0
+        || desc.VendorId == 0
+        || desc.DeviceId == 0
+        || driver == 0
+    {
+        return None;
+    }
+    let mut hash = blake3::Hasher::new();
+    for id in [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision] {
+        hash.update(&id.to_le_bytes());
+    }
+    hash.update(b"desc:");
+    for &unit in desc.Description.iter().take_while(|&&u| u != 0) {
+        let unit = u8::try_from(unit).map_or(unit, |ascii| u16::from(ascii.to_ascii_lowercase()));
+        hash.update(&unit.to_le_bytes());
+    }
+    Some(crate::pipeline::WindowsIdentity { adapter: *hash.finalize().as_bytes(), driver, pix })
+}
+
 pub(crate) fn on_wine() -> bool {
     static WINE: OnceLock<bool> = OnceLock::new();
     *WINE.get_or_init(|| {

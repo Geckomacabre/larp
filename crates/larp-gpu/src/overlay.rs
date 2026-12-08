@@ -89,6 +89,15 @@ pub struct Panel {
     pub rows: Vec<Row>,
 }
 
+impl Panel {
+    /// At least `least` columns wide (upstream widens further for translated
+    /// labels; here the English widths are kept).
+    pub fn fit(mut self, least: u16) -> Self {
+        self.columns = self.columns.max(least);
+        self
+    }
+}
+
 /// A place a panel is drawn at, each with a panel of its own: the middle
 /// of the output (the menu's, [`show`]), its top left corner
 /// ([`show_in_corner`]), the middle of its top ([`show_at_top`]), its left

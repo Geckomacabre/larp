@@ -13,8 +13,10 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry is `blobs/<first two hex digits>/<the rest>` beside the
-//!   library's file: a header of ours (a tag, the blob's length and a hash
+//! - An entry's name is split into its first two hex digits and the rest.
+//!   Native Windows uses a directory for the adapter, driver and PIX mode,
+//!   or keeps blobs in process if that identity is unavailable.
+//!   Each file has a header of ours (a tag, the blob's length and a hash
 //!   of it), then the host's blob. A file that is short, of another tag or
 //!   whose hash does not match is counted as damaged and taken as absent.
 //! - Entries are written once, by one writer thread below normal priority
@@ -38,7 +40,7 @@
 //! - The list of the title's creations (`created`) is appended to by the
 //!   writer (at most every 20 s, from the sweep), and at the end.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Sender, channel};
@@ -47,7 +49,14 @@ use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The cache's folder for pipelines: the entries in `blobs/` under it, the
+#[cfg(test)]
+#[path = "blobs/hardware_test.rs"]
+mod hardware_test;
+#[cfg(test)]
+#[path = "blobs/tests.rs"]
+mod tests;
+
+/// The cache's folder for pipelines: driver blob directories under it, the
 /// lists of the title's creations (`super::created`) beside them.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
@@ -62,26 +71,169 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
     DIR.get()
 }
 
-/// The entries' folder: one of its own with the GPU capture library in
-/// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
-fn entries() -> Option<PathBuf> {
-    static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
+/// The persistent properties of the device used to create native blobs.
+#[derive(Clone, Copy)]
+pub(crate) struct WindowsIdentity {
+    pub(crate) adapter: [u8; 32],
+    pub(crate) driver: u64,
+    pub(crate) pix: bool,
+}
+
+static WINDOWS_IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
+
+/// Called once the native device and its capture mode have been selected.
+pub(crate) fn set_windows_identity(identity: Option<WindowsIdentity>) {
+    let _ = WINDOWS_IDENTITY.set(identity);
+}
+
+enum Scope<'a> {
+    NativeWindows(Option<WindowsIdentity>),
+    Wine { pix: bool, vkd3d: Option<&'a str> },
+}
+
+type Pending = Mutex<HashMap<String, Arc<[u8]>>>;
+
+struct Store {
+    entries: Option<PathBuf>,
+    /// Entries awaiting the writer, or retained for this process when the
+    /// native device's identity could not be established.
+    pending: Arc<Pending>,
+    /// What `pending` retains for this process, with no `entries`
+    /// ([`retain`]): untouched while there is a writer. Always locked after
+    /// `pending`.
+    retained: Mutex<Retained>,
+    /// The most bytes `retained` holds ([`retain`]): [`retained_cap_now`]
+    /// for the run's store, given outright by tests so that none of them
+    /// depends on `LARP_PIPELINE_BLOBS_MEMORY_MB` in the environment.
+    retained_cap: u64,
+}
+
+/// The blobs retained in process with no folder for them ([`retain`]):
+/// their names oldest first with their sizes, and the sum of those.
+#[derive(Default)]
+struct Retained {
+    order: VecDeque<(String, usize)>,
+    bytes: u64,
+}
+
+/// What [`retain`] holds at most when `LARP_PIPELINE_BLOBS_MEMORY_MB` is not set.
+const RETAINED_MB_DEFAULT: u64 = 1024;
+
+/// What the blobs retained in process may take, in bytes
+/// (`LARP_PIPELINE_BLOBS_MEMORY_MB`, [`RETAINED_MB_DEFAULT`] if unset or
+/// not a number; 0 retains none). Unbounded, a run of 94,000 pipelines
+/// kept 4.9 GB of blobs it would mostly never read again.
+fn retained_cap(value: Option<&str>) -> u64 {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(RETAINED_MB_DEFAULT)
+        .saturating_mul(1 << 20)
+}
+
+fn retained_cap_now() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| retained_cap(std::env::var("LARP_PIPELINE_BLOBS_MEMORY_MB").ok().as_deref()))
+}
+
+/// Retains `blob` under `name` in `map` for this process, the oldest
+/// evicted first to keep at most `cap` bytes of blobs; one already under
+/// `name` (a refused blob replaced) leaves first, so each name is counted
+/// once. A blob larger than `cap` is not retained (and with `cap` 0 none
+/// is): it is made again when asked for.
+fn retain(map: &mut HashMap<String, Arc<[u8]>>, retained: &mut Retained, name: &str, blob: Arc<[u8]>, cap: u64) {
+    if map.remove(name).is_some()
+        && let Some(at) = retained.order.iter().position(|(n, _)| n == name)
+        && let Some((_, len)) = retained.order.remove(at)
+    {
+        retained.bytes -= len as u64;
+    }
+    let len = blob.len();
+    if cap == 0 || len as u64 > cap {
+        return;
+    }
+    map.insert(name.to_owned(), blob);
+    retained.order.push_back((name.to_owned(), len));
+    retained.bytes += len as u64;
+    while retained.bytes > cap {
+        let Some((oldest, len)) = retained.order.pop_front() else { break };
+        map.remove(&oldest);
+        retained.bytes -= len as u64;
+    }
+}
+
+impl Store {
+    fn new(root: &Path, scope: Scope<'_>, retained_cap: u64) -> Self {
+        let entries = match scope {
+            Scope::NativeWindows(Some(identity)) => {
+                let adapter = blake3::Hash::from_bytes(identity.adapter);
+                let mode = if identity.pix { "pix" } else { "plain" };
+                Some(root.join(format!("blobs-windows-v1-{adapter}-{:016x}-{mode}", identity.driver)))
+            }
+            Scope::NativeWindows(None) => None,
+            Scope::Wine { pix: true, .. } => Some(root.join("blobs-pix")),
+            Scope::Wine { pix: false, vkd3d: Some(host) } => Some(root.join(format!("blobs-{host}"))),
+            Scope::Wine { pix: false, vkd3d: None } => Some(root.join("blobs")),
+        };
+        Self { entries, pending: Arc::default(), retained: Mutex::default(), retained_cap }
+    }
+
+    fn on_disk(&self, name: &str) -> bool {
+        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).contains_key(name) {
+            return true;
+        }
+        self.entries.as_ref().is_some_and(|dir| {
+            std::fs::metadata(path_of(dir, name)).is_ok_and(|m| m.is_file() && m.len() > HEADER as u64)
+        })
+    }
+}
+
+fn store() -> Option<&'static Store> {
+    static STORE: OnceLock<Store> = OnceLock::new();
     let dir = DIR.get()?;
-    Some(
-        ENTRIES
-            .get_or_init(|| {
-                if crate::pix::capturing() {
-                    dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
-                    dir.join(format!("blobs-{host}"))
-                } else {
-                    dir.join("blobs")
-                }
-            })
-            .clone(),
-    )
+    if !blobs_on() {
+        return None;
+    }
+    let native = if crate::host::on_wine() { None } else { Some(WINDOWS_IDENTITY.get()?) };
+    Some(STORE.get_or_init(|| {
+        let scope = match native {
+            Some(identity) => Scope::NativeWindows(*identity),
+            None => {
+                let pix = crate::pix::capturing();
+                let vkd3d = if pix { None } else { vkd3d_host() };
+                Scope::Wine { pix, vkd3d }
+            }
+        };
+        let store = Store::new(dir, scope, retained_cap_now());
+        if let Some(entries) = &store.entries {
+            tracing::debug!(folder = %entries.display(), "pipeline blobs: scoped entries");
+        } else {
+            tracing::warn!("pipeline blobs: the native adapter or driver identity is unavailable, blobs are kept in this process");
+        }
+        store
+    }))
+}
+
+/// Whether compiled pipelines are kept on disk and loaded from there
+/// (`LARP_PIPELINE_BLOBS=0` turns that off). Off, every pipeline is made
+/// without a blob and none is kept, while the lists of the title's
+/// creations are still read and written. Under Wine with Mesa RADV on
+/// RDNA2, pipelines made from their blobs drew corrupted geometry and hung
+/// the GPU where the same pipelines made anew did not (#732).
+fn blobs_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = blobs_switch(std::env::var("LARP_PIPELINE_BLOBS").ok().as_deref());
+        if !on {
+            tracing::info!("pipeline blobs: off (LARP_PIPELINE_BLOBS=0), every pipeline is made anew");
+        }
+        on
+    })
+}
+
+/// `LARP_PIPELINE_BLOBS`: `0` or `off` turns the blobs off; unset or any
+/// other value keeps them.
+fn blobs_switch(value: Option<&str>) -> bool {
+    !value.map(str::trim).is_some_and(|v| v == "0" || v.eq_ignore_ascii_case("off"))
 }
 
 /// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
@@ -149,6 +301,11 @@ pub(crate) fn save_created() {
         }
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline creations: the list for the next start is not saved"),
         _ => {}
+    }
+    match super::manifest::flush() {
+        Some(Ok(entries)) => tracing::debug!(entries, "pipeline warm manifest: saved for the next start"),
+        Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
+        None => {}
     }
 }
 
@@ -303,12 +460,37 @@ thread_local! {
     /// This thread makes a pipeline only for its blob ([`unless_on_disk`]),
     /// and whether [`pipeline`] passed one over because it had one.
     static WARMING: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    /// This thread is making a pipeline a title thread waited for
+    /// ([`in_play`]).
+    static IN_PLAY_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The name of the pipeline [`pipeline`] was last asked for on this
+    /// thread ([`take_last_name`]).
+    static LAST_NAME: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The name on disk of the pipeline [`pipeline`] was last asked for on this
+/// thread, made, loaded or passed over, taken (so `None` until it is asked
+/// for another): what `super::manifest` keeps against a title pipeline's key.
+pub(crate) fn take_last_name() -> Option<String> {
+    LAST_NAME.with(|name| name.borrow_mut().take())
+}
+
+/// The folder this run's blobs are kept in: `None` with the blobs off
+/// ([`blobs_on`]), without a cache folder, or with blobs kept in process.
+pub(crate) fn entries_dir() -> Option<&'static Path> {
+    store()?.entries.as_deref()
+}
+
+/// Whether the blob named `name` is queued for the writer or on disk
+/// ([`Store::on_disk`]): what [`unless_on_disk`] passes a pipeline over for.
+pub(crate) fn on_disk(name: &str) -> bool {
+    store().is_some_and(|store| store.on_disk(name))
 }
 
 /// `make`'s result and whether it was passed over: with `warming`, a
 /// graphics or mesh pipeline [`pipeline`] is asked for on this thread
 /// meanwhile is not created if its entry is on disk or queued for the
-/// writer ([`on_disk`]); `make` then sees the creation fail, and says
+/// writer ([`Store::on_disk`]); `make` then sees the creation fail, and says
 /// nothing of it ([`passed_over`]). For a pipeline made at the menu for
 /// its blob alone (`super::make`): at a start after the first, every one.
 pub(crate) fn unless_on_disk<T>(warming: bool, make: impl FnOnce() -> T) -> (T, bool) {
@@ -325,13 +507,33 @@ pub(crate) fn passed_over() -> bool {
     WARMING.get().1
 }
 
-/// Whether the entry named `name` is queued for the writer or on disk at
-/// its full header's length (a damaged one is found when it is read).
-fn on_disk(name: &str) -> bool {
-    if QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|q| q.contains_key(name)) {
-        return true;
+/// Runs `f` counting the pipelines it creates as in play: made by a title
+/// thread that waited for them ([`super::make::wait_for`]).
+pub(crate) fn in_play<R>(f: impl FnOnce() -> R) -> R {
+    /// Puts the thread's earlier state back, also if `f` unwinds.
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            IN_PLAY_NOW.with(|now| now.set(self.0));
+        }
     }
-    entries().is_some_and(|dir| std::fs::metadata(path_of(&dir, name)).is_ok_and(|m| m.len() > HEADER as u64))
+    let _restore = Restore(IN_PLAY_NOW.with(|now| now.replace(true)));
+    f()
+}
+
+/// Counts a creation towards the in-play split when this thread is in
+/// [`in_play`]: with its blob or compiled without one, and the time in the
+/// driver's creation call.
+fn note_in_play(from_blob: bool, driver: Duration) {
+    if !IN_PLAY_NOW.with(std::cell::Cell::get) {
+        return;
+    }
+    let counts = if from_blob {
+        &COUNTS.in_play_from_blob
+    } else {
+        &COUNTS.in_play_compiled
+    };
+    counts.add(driver);
 }
 
 /// What [`read`] found for a pipeline.
@@ -345,19 +547,19 @@ enum Found {
 }
 
 /// The entry named `name`: still in the writer's queue, or on disk.
-fn read(name: &str) -> Found {
-    if let Some(blob) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|q| q.get(name)) {
+fn read(store: &Store, name: &str) -> Found {
+    if let Some(blob) = store.pending.lock().unwrap_or_else(|e| e.into_inner()).get(name) {
         return Found::Blob(blob.clone());
     }
-    let Some(dir) = entries() else { return Found::Absent };
+    let Some(dir) = &store.entries else { return Found::Absent };
     let _zone = larp_tracy::zone!("pipeline blob: read");
     let began = Instant::now();
-    let bytes = std::fs::read(path_of(&dir, name));
+    let bytes = std::fs::read(path_of(dir, name));
     let found = match bytes {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Found::Absent,
         Err(_) => Found::Damaged,
         Ok(bytes) => {
-            let whole = bytes.len() >= HEADER
+            let whole = bytes.len() > HEADER
                 && &bytes[..8] == TAG
                 && u64::from_le_bytes(bytes[8..16].try_into().unwrap_or_default()) == (bytes.len() - HEADER) as u64
                 && bytes[16..HEADER] == blake3::hash(&bytes[HEADER..]).as_bytes()[..16];
@@ -418,6 +620,10 @@ struct Counts {
     /// Creation by kind ([`KINDS`]): with a blob (accepted), and without.
     with_blob: [Timed; 3],
     without: [Timed; 3],
+    /// Creation by a title thread that waited for it ([`in_play`]): with its
+    /// blob, and compiled without one.
+    in_play_from_blob: Timed,
+    in_play_compiled: Timed,
     /// The bytes of the blobs pipelines were created with, by kind: what a
     /// pipeline kept alive holds on the host's side is about its blob.
     blob_bytes: [AtomicU64; 3],
@@ -437,18 +643,37 @@ static COUNTS: Counts = Counts {
     read: Timed::new(),
     with_blob: [const { Timed::new() }; 3],
     without: [const { Timed::new() }; 3],
+    in_play_from_blob: Timed::new(),
+    in_play_compiled: Timed::new(),
     blob_bytes: [const { AtomicU64::new(0) }; 3],
 };
+
+/// In-play creations of one kind (with a blob or compiled without one), with
+/// the time in the driver's creation call.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct InPlay {
+    pub(crate) n: u64,
+    pub(crate) total_ms: f64,
+    pub(crate) longest_ms: f64,
+}
+
+/// In-play creations from their blob and compiled without one ([`in_play`]).
+pub(crate) fn in_play_counts() -> (InPlay, InPlay) {
+    let one = |timed: &Timed| InPlay {
+        n: timed.n(),
+        total_ms: timed.0[1].load(Relaxed) as f64 / 1e3,
+        longest_ms: timed.0[2].load(Relaxed) as f64 / 1e3,
+    };
+    (one(&COUNTS.in_play_from_blob), one(&COUNTS.in_play_compiled))
+}
 
 /// Blobs the host refused at creation, by result code.
 static REFUSED: Mutex<BTreeMap<i32, u64>> = Mutex::new(BTreeMap::new());
 
-/// Pipelines not created because their entry was there ([`unless_on_disk`]).
+/// Pipelines not created because their entry was there ([`unless_on_disk`])
+/// and nothing asked for them: counted by `super::make` once released, so one
+/// a draw asked for meanwhile, and that is made after all, is not counted.
 pub(crate) static PASSED_OVER: AtomicU64 = AtomicU64::new(0);
-
-/// Blobs handed to the writer and not on disk yet, by name: a second
-/// pipeline of the same name meanwhile is given this one.
-static QUEUED: Mutex<Option<HashMap<String, Arc<[u8]>>>> = Mutex::new(None);
 
 /// The pipeline named `name`, of `kind`: by `create` with its cached blob
 /// if there is one, else (or if the host refuses it) by `create(None)`,
@@ -458,14 +683,24 @@ pub(crate) fn pipeline(
     kind: &str,
     create: impl Fn(Option<&[u8]>) -> windows::core::Result<ID3D12PipelineState>,
 ) -> windows::core::Result<ID3D12PipelineState> {
-    if WARMING.get().0 && kind != "compute" && on_disk(name) {
+    pipeline_in(store(), name, kind, create, cached_blob)
+}
+
+fn pipeline_in<T>(
+    store: Option<&Store>,
+    name: &str,
+    kind: &str,
+    create: impl Fn(Option<&[u8]>) -> windows::core::Result<T>,
+    cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
+) -> windows::core::Result<T> {
+    LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
+    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
-        PASSED_OVER.fetch_add(1, Relaxed);
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }
     let kind = KINDS.iter().position(|&k| k == kind).unwrap_or(KINDS.len() - 1);
     let began = Instant::now();
-    let (found, replace) = match read(name) {
+    let (found, replace) = match store.map_or(Found::Absent, |store| read(store, name)) {
         Found::Blob(blob) => {
             let created = Instant::now();
             let made = {
@@ -474,7 +709,9 @@ pub(crate) fn pipeline(
             };
             match made {
                 Ok(pso) => {
-                    COUNTS.with_blob[kind].add(created.elapsed());
+                    let driver = created.elapsed();
+                    COUNTS.with_blob[kind].add(driver);
+                    note_in_play(true, driver);
                     COUNTS.blob_bytes[kind].fetch_add(blob.len() as u64, Relaxed);
                     LOADED.fetch_add(1, Relaxed);
                     crate::host::trail(|| {
@@ -519,7 +756,9 @@ pub(crate) fn pipeline(
         let _call = call("make", name);
         create(None)?
     };
-    COUNTS.without[kind].add(created.elapsed());
+    let driver = created.elapsed();
+    COUNTS.without[kind].add(driver);
+    note_in_play(false, driver);
     MADE.fetch_add(1, Relaxed);
     crate::host::trail(|| {
         format!(
@@ -528,21 +767,14 @@ pub(crate) fn pipeline(
             began.elapsed().as_secs_f64() * 1e3
         )
     });
-    if DIR.get().is_none() {
-        return Ok(pso);
-    }
+    let Some(store) = store else { return Ok(pso) };
     let asked = Instant::now();
     let getting = larp_tracy::zone!("pipeline blob: get from the host");
-    // SAFETY: a live pipeline; the blob is copied out before it is let go.
-    let blob = unsafe { pso.GetCachedBlob() }.map(|blob| {
-        // SAFETY: the blob's own bytes, alive until it is released.
-        let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()) };
-        Arc::<[u8]>::from(bytes)
-    });
+    let blob = cached_blob(&pso);
     drop(getting);
     COUNTS.get_blob.add(asked.elapsed());
     match blob {
-        Ok(blob) if !blob.is_empty() => queue(name, blob, replace),
+        Ok(blob) if !blob.is_empty() => keep(store, name, blob, replace),
         Ok(_) => {
             COUNTS.blob_failed.fetch_add(1, Relaxed);
         }
@@ -555,32 +787,66 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+fn cached_blob(pso: &ID3D12PipelineState) -> windows::core::Result<Arc<[u8]>> {
+    // SAFETY: a live pipeline; the blob is copied out before it is released.
+    let blob = unsafe { pso.GetCachedBlob()? };
+    let size = unsafe { blob.GetBufferSize() };
+    if size == 0 {
+        return Ok(Arc::from([]));
+    }
+    // SAFETY: the nonempty blob owns these bytes until it is released.
+    let bytes = unsafe { std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), size) };
+    Ok(Arc::from(bytes))
+}
+
 /// What the writer is given.
 enum Job {
     /// An entry: written unless one is there already, or over it
     /// (`replace`: the one there was refused or damaged).
-    Entry { name: String, blob: Arc<[u8]>, replace: bool },
+    Entry { dir: PathBuf, pending: Arc<Pending>, name: String, blob: Arc<[u8]>, replace: bool },
     /// The list of the title's creations, and the counts' line after it.
     Created,
 }
 
-/// Hands `blob` to the writer.
-fn queue(name: &str, blob: Arc<[u8]>, replace: bool) {
-    QUEUED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .get_or_insert_with(HashMap::new)
-        .insert(name.to_owned(), blob.clone());
+/// Publishes the blob for this process and, when scoped, for later runs;
+/// with no folder for them, retained in process within a cap ([`retain`]).
+fn keep(store: &Store, name: &str, blob: Arc<[u8]>, replace: bool) {
+    let mut pending = store.pending.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(dir) = &store.entries else {
+        let mut retained = store.retained.lock().unwrap_or_else(|e| e.into_inner());
+        retain(&mut pending, &mut retained, name, blob, store.retained_cap);
+        return;
+    };
+    pending.insert(name.to_owned(), blob.clone());
     COUNTS.queue_peak.fetch_max(COUNTS.queue.fetch_add(1, Relaxed) + 1, Relaxed);
-    if !send(Job::Entry { name: name.to_owned(), blob, replace }) {
-        forget(name);
+    if !send(Job::Entry {
+        dir: dir.clone(),
+        pending: store.pending.clone(),
+        name: name.to_owned(),
+        blob,
+        replace,
+    }) {
+        pending.remove(name);
+        COUNTS.queue.fetch_sub(1, Relaxed);
     }
 }
 
-/// The entry named `name` is no longer in the queue.
-fn forget(name: &str) {
-    if let Some(queued) = QUEUED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
-        queued.remove(name);
+/// The entries given to the writer and not written yet.
+pub(crate) fn queued_writes() -> u64 {
+    COUNTS.queue.load(Relaxed)
+}
+
+/// The most entries given to the writer and not written yet at once, since
+/// the start.
+pub(crate) fn queue_peak() -> u64 {
+    COUNTS.queue_peak.load(Relaxed)
+}
+
+/// Removes a completed job's blob if a later job has not replaced it.
+fn forget(pending: &Pending, name: &str, blob: &Arc<[u8]>) {
+    let mut pending = pending.lock().unwrap_or_else(|e| e.into_inner());
+    if pending.get(name).is_some_and(|entry| Arc::ptr_eq(entry, blob)) {
+        pending.remove(name);
     }
     COUNTS.queue.fetch_sub(1, Relaxed);
 }
@@ -599,9 +865,9 @@ fn send(job: Job) -> bool {
             }
             for job in jobs {
                 match job {
-                    Job::Entry { name, blob, replace } => {
-                        write(&name, &blob, replace);
-                        forget(&name);
+                    Job::Entry { dir, pending, name, blob, replace } => {
+                        write(&dir, &name, &blob, replace);
+                        forget(&pending, &name, &blob);
                     }
                     Job::Created => {
                         save_created();
@@ -625,15 +891,14 @@ fn send(job: Job) -> bool {
 
 /// Writes the entry named `name` (the writer's thread): to a temporary
 /// name beside it, renamed over it when whole.
-fn write(name: &str, blob: &[u8], replace: bool) {
-    let Some(dir) = entries() else { return };
+fn write(dir: &Path, name: &str, blob: &[u8], replace: bool) {
     let _zone = larp_tracy::zone!("pipeline blob: write");
-    let path = path_of(&dir, name);
+    let path = path_of(dir, name);
     if !replace && path.is_file() {
         return;
     }
     let began = Instant::now();
-    let tmp = path.with_extension("tmp");
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let written = path
         .parent()
         .map_or(Ok(()), std::fs::create_dir_all)

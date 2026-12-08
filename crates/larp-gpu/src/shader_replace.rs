@@ -205,6 +205,34 @@ pub fn open() -> Result<(), String> {
         .map_err(Clone::clone)
 }
 
+/// What identifies the replacements this run uses, for the pipelines' warm
+/// manifest (`pipeline::manifest`): whether they are switched off, whether
+/// and why the folder was not read, and every usable file by name and bytes.
+pub(crate) fn identity() -> [u8; 32] {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&[u8::from(switched_off())]);
+    match FOLDER.get() {
+        None => {
+            hash.update(b"unopened");
+        }
+        Some(Err(why)) => {
+            hash.update(b"unread");
+            hash.update(why.as_bytes());
+        }
+        Some(Ok(files)) => {
+            hash.update(b"read");
+            let mut keys: Vec<_> = files.keys().collect();
+            keys.sort();
+            for key in keys {
+                hash.update(key.0.as_bytes());
+                hash.update(key.1.as_bytes());
+                hash.update(&files[key].bytes);
+            }
+        }
+    }
+    *hash.finalize().as_bytes()
+}
+
 /// `LARP_SHADER_REPLACE=0` (or `off`): no replacement is read and every
 /// shader is the translation's, to tell a fault that goes with a
 /// replacement from one that does not without moving the folder.
