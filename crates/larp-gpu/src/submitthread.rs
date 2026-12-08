@@ -242,7 +242,7 @@ pub(crate) fn say_switches() {
             (true, false) => "asked but off (needs submissions sent ahead: LARP_GPU_TIMING is set)",
             _ => "off",
         },
-        if merge_barriers() { "on (not built yet: no effect)" } else { "off" },
+        if merge_barriers() { "on (a title barrier's buffer entries as one global barrier)" } else { "off" },
         if crate::host::submit_check() { "on" } else { "off" },
     );
 }

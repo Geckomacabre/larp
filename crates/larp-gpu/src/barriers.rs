@@ -413,6 +413,37 @@ pub(crate) struct Global {
 /// title's mappings becomes: everything before, everything after.
 pub(crate) const FULL: Global = Global { sync: [SYNC_ALL, SYNC_ALL], access: [ACCESS_COMMON, ACCESS_COMMON] };
 
+/// One global barrier that orders what each of `globals` orders: the union
+/// of their syncs, and of their accesses, where COMMON (any access) in any
+/// of them stays COMMON and NO_ACCESS gives way to the others' bits. A pair
+/// a global barrier does not take ([`Global::global_takes`]) becomes any
+/// access, as [`Read::host_access`] does. Waiting on more than one entry
+/// would is the only cost; nothing an entry orders is lost.
+pub(crate) fn merged(globals: &[Global]) -> Global {
+    let mut out = Global { sync: [SYNC_NONE; 2], access: [ACCESS_NO_ACCESS; 2] };
+    let mut any = [false; 2];
+    for g in globals {
+        for i in 0..2 {
+            out.sync[i] |= g.sync[i];
+            match g.access[i] {
+                ACCESS_COMMON => any[i] = true,
+                ACCESS_NO_ACCESS => {}
+                bits if out.access[i] == ACCESS_NO_ACCESS => out.access[i] = bits,
+                bits => out.access[i] |= bits,
+            }
+        }
+    }
+    for i in 0..2 {
+        if any[i] {
+            out.access[i] = ACCESS_COMMON;
+        }
+    }
+    if !out.global_takes() {
+        out.access = [ACCESS_COMMON, ACCESS_COMMON];
+    }
+    out
+}
+
 impl Global {
     /// Whether what follows it reads indirect arguments behind it: SyncAfter
     /// covers execute-indirect and AccessAfter names indirect arguments or
@@ -736,6 +767,16 @@ impl Read {
         stats::add(stats::ANY_ACCESS, u64::from(self.any_access));
     }
 
+    /// `LARP_MERGE_BARRIERS=1`: the kept entries as one global barrier
+    /// ([`merged`]), which orders everything each of them orders.
+    fn merge(&mut self) {
+        if self.kept.len() > 1 {
+            let one = merged(&self.kept);
+            self.kept.clear();
+            self.kept.push(one);
+        }
+    }
+
     /// One texture entry of a group, as a barrier on the texture's host
     /// texture (made now if it is not: the module's notes), with what it
     /// says to the list and to the texture's twin.
@@ -1024,6 +1065,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         self::read(count, groups, read);
         read.widen();
         read.host_access();
+        if crate::submitthread::merge_barriers() {
+            read.merge();
+        }
         #[cfg(feature = "diagnostics")]
         list.note_op(|| {
             let recorded = if read.kept.is_empty() && read.textures.is_empty() {
@@ -1602,5 +1646,50 @@ pub(crate) mod stats {
             c[SYNC_420],
             c[SYNC_418],
         );
+    }
+}
+
+#[cfg(test)]
+mod merge_tests {
+    use super::*;
+
+    fn g(sync: [u32; 2], access: [u32; 2]) -> Global {
+        Global { sync, access }
+    }
+
+    #[test]
+    fn merged_takes_the_union_of_syncs_and_accesses() {
+        let a = g([SYNC_COMPUTE_SHADING, SYNC_ALL_SHADING], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+        let b = g([SYNC_COPY, SYNC_COMPUTE_SHADING], [ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS]);
+        let m = merged(&[a, b]);
+        assert_eq!(m.sync, [SYNC_COMPUTE_SHADING | SYNC_COPY, SYNC_ALL_SHADING | SYNC_COMPUTE_SHADING]);
+        assert_eq!(m.access, [ACCESS_UNORDERED_ACCESS | ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE | ACCESS_UNORDERED_ACCESS]);
+    }
+
+    #[test]
+    fn any_access_in_one_entry_stays_any_access() {
+        let a = g([SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
+        let b = g([SYNC_ALL, SYNC_ALL], [ACCESS_COMMON, ACCESS_COMMON]);
+        let m = merged(&[a, b]);
+        assert_eq!(m.access, [ACCESS_COMMON, ACCESS_COMMON]);
+        assert_eq!(m.sync, [SYNC_COPY | SYNC_ALL, SYNC_ALL_SHADING | SYNC_ALL]);
+    }
+
+    #[test]
+    fn the_merge_orders_everything_each_entry_orders() {
+        let entries = [
+            g([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]),
+            g([SYNC_COPY, SYNC_ALL_SHADING], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]),
+            g([SYNC_ALL_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE]),
+        ];
+        let m = merged(&entries);
+        for e in &entries {
+            for i in 0..2 {
+                assert_eq!(m.sync[i] & e.sync[i], e.sync[i]);
+                assert!(m.access[i] == ACCESS_COMMON || m.access[i] & e.access[i] == e.access[i]);
+            }
+        }
+        assert!(m.global_takes() || m.access == [ACCESS_COMMON, ACCESS_COMMON]);
+        assert!(m.orders_indirect());
     }
 }
